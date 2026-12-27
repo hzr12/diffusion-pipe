@@ -4,15 +4,14 @@
 #                       + ModelScope 自动上传，一键运行脚本 (Linux/ROCm)
 #
 # 目标机器: 1x AMD Radeon PRO W7900D 48GB (ROCm), 55GB RAM, 25GB/100GB workspace
-# 启动:
-#   export MODELSCOPE_TOKEN=ms-xxxx
-#   export MODELSCOPE_REPO=your-name/anima-fft
-#   ./run.sh                  # 全量训练（首次自动下载 Anima 权重 + 生成配置）
-#   ./run.sh --probe           # 只检查环境/依赖/GPU，不训练
-#   ./run.sh --download-models # 只下载 3 个 Anima 权重文件
-#   ./run.sh --resume          # 从 output_dir 最新 run 恢复
-#   ./run.sh --steps 50        # 冒烟：只跑 50 步
-#   ./run.sh --lora           # 改跑 LoRA（默认全参 FFT）
+# 启动（只需填 3 个变量）:
+#   export ANIMA_MODEL=/path/to/你的主权重.safetensors      # 自己选的 Anima 权重
+#   export MODELSCOPE_TOKEN=ms-xxxx                        # 上传用
+#   export MODELSCOPE_REPO=your-name/anima-fft            # 上传目标仓库
+#   ./run.sh                  # 全量训练（自动从 ModelScope 下 VAE/Qwen3 + 流式数据）
+#   ./run.sh --steps 50        # 冒烟 50 步
+#   ./run.sh --resume          # 续训
+#   ./run.sh --probe           # 只体检环境
 # ==============================================================================
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -28,20 +27,23 @@ CONFIG_MAIN="${CONFIG_MAIN:-$ROOT_DIR/configs/anima_fft.toml}"
 CONFIG_DATA="${CONFIG_DATA:-$ROOT_DIR/configs/anima_booru.toml}"
 LOG_FILE="${LOG_FILE:-$ROOT_DIR/train.log}"
 
-ANIMA_REPO="${ANIMA_REPO:-circlestone-labs/Anima}"
-TRANSFORMER_FILE="${TRANSFORMER_FILE:-anima-base-v1.0.safetensors}"
-ANIMA_SOURCE_PATH="${ANIMA_SOURCE_PATH:-split_files/diffusion_models/$TRANSFORMER_FILE}"
-VAE_SOURCE_PATH="${VAE_SOURCE_PATH:-split_files/vae/qwen_image_vae.safetensors}"
-LLM_SOURCE_PATH="${LLM_SOURCE_PATH:-split_files/text_encoders/qwen_3_06b_base.safetensors}"
+ANIMA_MODEL="${ANIMA_MODEL:-}"           # 必填：你自己的 Anima 主权重 .safetensors 路径
+MS_ANIMA_REPO="${MS_ANIMA_REPO:-circlestone-labs/Anima}"
+MS_VAE_FILE="${MS_VAE_FILE:-split_files/vae/qwen_image_vae.safetensors}"
+MS_LLM_FILE="${MS_LLM_FILE:-split_files/text_encoders/qwen_3_06b_base.safetensors}"
+VAE_PATH="$MODEL_DIR/qwen_image_vae.safetensors"
+LLM_PATH="$MODEL_DIR/qwen_3_06b_base.safetensors"
 
 HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 DATA_SOURCE="${DATA_SOURCE:-hf}"          # hf | modelscope (仅 danbooru2026)
 BOORU_SOURCES="${BOORU_SOURCES:-danbooru2026,gelbooru2026}"
-BOORU_BUCKETS_SFW="${BOORU_BUCKETS_SFW:-50000}"
-BOORU_BUCKETS_NSFW="${BOORU_BUCKETS_NSFW:-0}"
-MAX_SAMPLES="${MAX_SAMPLES:-100000}"
+BOORU_SFW="${BOORU_SFW:-3000000}"         # 首期 5.5M：SFW 3.0M
+BOORU_NSFW="${BOORU_NSFW:-2500000}"       #             NSFW 2.5M
+NL_RATIO="${NL_RATIO:-0.35}"              # 严格样本级 35% 自然语言(essence-2026)
+NL_E621_RATIO="${NL_E621_RATIO:-0.15}"    # NL 内 15% e621
+INCLUDE_ESSENCE="${INCLUDE_ESSENCE:-1}"
+MAX_SAMPLES="${MAX_SAMPLES:-5500000}"
 RESOLUTIONS="${RESOLUTIONS:-512}"
-
 LRU_GB="${LRU_GB:-5.0}"
 WARMUP_SAMPLES="${WARMUP_SAMPLES:-128}"
 UPLOAD_INTERVAL="${UPLOAD_INTERVAL:-20}"
@@ -54,18 +56,14 @@ log() { printf '\033[1;36m[run]\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31m[run] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 DO_PROBE=0
-DO_DOWNLOAD=0
 DO_RESUME=0
-USE_LORA=0
 STEPS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --probe)          DO_PROBE=1; shift ;;
-    --download-models) DO_DOWNLOAD=1; shift ;;
     --resume)          DO_RESUME=1; shift ;;
-    --lora)           USE_LORA=1; shift ;;
     --steps)           STEPS="$2"; shift 2 ;;
-    -h|--help)         sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help)         sed -n '2,15p' "$0"; exit 0 ;;
     *)                 die "unknown argument: $1 (use --help)" ;;
   esac
 done
@@ -97,51 +95,30 @@ PY
 python -c "import deepspeed, datasets, pyarrow, requests, PIL, safetensors, toml, tqdm" \
   || die "缺少依赖，先执行: pip install deepspeed datasets pyarrow requests pillow safetensors toml tqdm modelscope"
 
+# ------------------------------------------------------------------------------
+# 2. 权重：主模型自己给；VAE + Qwen3 CLIP 从 ModelScope 官方仓库下载
+# ------------------------------------------------------------------------------
 if [[ "$DO_PROBE" == "1" ]]; then
   log "probe OK"; exit 0
 fi
+[[ -n "$ANIMA_MODEL" && -s "$ANIMA_MODEL" ]] || die "请先 export ANIMA_MODEL=/path/to/你的Anima主权重.safetensors"
 
-# ------------------------------------------------------------------------------
-# 2. 下载 Anima 官方 ComfyUI 权重（断点续传，可重入）
-# ------------------------------------------------------------------------------
-download_one() {
+ms_download() {
   local src="$1" dst="$2"
-  local url="$HF_ENDPOINT/$ANIMA_REPO/resolve/main/$src"
-  if [[ -s "$dst" ]]; then
-    log "exists: $dst ($(du -h "$dst" | cut -f1))"
-    return 0
-  fi
-  log "downloading $src -> $dst"
+  local url="https://modelscope.cn/models/$MS_ANIMA_REPO/resolve/master/$src"
+  if [[ -s "$dst" ]]; then log "exists: $dst"; return 0; fi
+  log "ModelScope 下载 $src"
   curl --http1.1 -C - --retry 5 --retry-delay 3 -fL -o "$dst.part" "$url" \
-    || die "download failed: $url  (可在浏览器手动下载到 $dst)"
+    || die "下载失败: $url （可安装 modelscope CLI: modelscope download --model $MS_ANIMA_REPO $src --local_dir $MODEL_DIR）"
   mv "$dst.part" "$dst"
 }
-
-download_models() {
-  download_one "$ANIMA_SOURCE_PATH" "$MODEL_DIR/$TRANSFORMER_FILE"
-  download_one "$VAE_SOURCE_PATH"   "$MODEL_DIR/qwen_image_vae.safetensors"
-  download_one "$LLM_SOURCE_PATH"   "$MODEL_DIR/qwen_3_06b_base.safetensors"
-}
-
-if [[ "$DO_DOWNLOAD" == "1" ]]; then
-  download_models; log "models ready"; exit 0
-fi
-download_models
+ms_download "$MS_VAE_FILE" "$VAE_PATH"
+ms_download "$MS_LLM_FILE" "$LLM_PATH"
 
 # ------------------------------------------------------------------------------
 # 3. 生成主训练 TOML（Anima 全参 / LoRA，ROCm 启动参数，自动上传）
 # ------------------------------------------------------------------------------
-ADAPTER_BLOCK=""
-if [[ "$USE_LORA" == "1" ]]; then
-  ADAPTER_BLOCK="
-[adapter]
-type = 'lora'
-rank = 32
-dtype = 'bfloat16'"
-  log "mode = LoRA rank32"
-else
-  log "mode = Full Fine-Tune (FFT, no [adapter])"
-fi
+log "mode = Full Fine-Tune (FFT, no [adapter])"
 
 cat > "$CONFIG_MAIN" <<EOF
 # Auto-generated by run.sh -- Anima on ROCm (W7900D 48GB)
@@ -174,13 +151,11 @@ x_axis_examples = false
 
 [model]
 type = 'anima'
-transformer_path = '$MODEL_DIR/$TRANSFORMER_FILE'
-vae_path = '$MODEL_DIR/qwen_image_vae.safetensors'
-llm_path = '$MODEL_DIR/qwen_3_06b_base.safetensors'
+transformer_path = '$ANIMA_MODEL'
+vae_path = '$VAE_PATH'
+llm_path = '$LLM_PATH'
 dtype = 'bfloat16'
 llm_adapter_lr = 0
-
-$ADAPTER_BLOCK
 
 [optimizer]
 type = 'adamw_optimi'
@@ -218,7 +193,10 @@ cache_dir = '$CACHE_DIR'
 plugin = 'booru_live'
 sources = $SOURCES_TOML
 data_source = '$DATA_SOURCE'
-buckets = {sfw = $BOORU_BUCKETS_SFW, nsfw = $BOORU_BUCKETS_NSFW}
+buckets = {sfw = $BOORU_SFW, nsfw = $BOORU_NSFW}
+include_essence = $INCLUDE_ESSENCE
+nl_ratio = $NL_RATIO
+nl_e621_ratio = $NL_E621_RATIO
 max_samples = $MAX_SAMPLES
 max_side = $RESOLUTIONS
 seed = 42

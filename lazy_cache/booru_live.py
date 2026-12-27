@@ -24,6 +24,7 @@ lazy_cache plugin interface; third-party deps are `requests`, `pyarrow`,
 from __future__ import annotations
 
 import io
+import math
 import os
 import random
 import tarfile
@@ -43,6 +44,7 @@ MODELSCOPE = os.environ.get('MODELSCOPE_ENDPOINT', 'https://modelscope.cn').rstr
 DANBOORU_REPO = 'nyanko-devs/danbooru2026'
 GELBOORU_REPO = 'nyanko-devs/gelbooru2026'
 MS_DANBOORU = 'mirror013/danbooru2026'
+ESSENCE_REPO = 'RicemanT/booru-essence-2026-tars'
 
 _SFW = {'g', 'general', 's', 'sensitive'}
 _NSFW = {'q', 'questionable', 'e', 'explicit'}
@@ -329,7 +331,14 @@ class _Index:
 
 
 class BooruLiveSource(SampleSource):
-    """Virtual SampleSource over danbooru2026 / gelbooru2026 tar shards."""
+    """Virtual SampleSource over booru tar shards + essence-2026 NL captions.
+
+    Mixing (strict per-sample counters, zero RNG variance):
+      - nl_ratio (default 0.35): exactly floor((k+1)*r)-floor(k*r) of samples
+        are natural-language captions from essence-2026.
+      - nl_e621_ratio (default 0.15): within NL samples, exactly this fraction
+        come from e621/furry essence entries (json['source']).
+    """
 
     name = 'booru_live'
 
@@ -342,6 +351,11 @@ class BooruLiveSource(SampleSource):
         self.max_side = int(config.get('max_side', 1024))
         self.seed = int(config.get('seed', 42))
         self.caption_prefix = str(config.get('caption_prefix', ''))
+        self.include_essence = bool(config.get('include_essence', True))
+        self.nl_ratio = max(0.0, min(1.0, float(config.get('nl_ratio', 0.35))))
+        self.nl_e621_ratio = max(0.0, min(1.0, float(config.get('nl_e621_ratio', 0.15))))
+        self._nl_counter = 0
+        self._e621_counter = 0
         self._index = _Index(self.sources, buckets, caption_cache_rgs=int(config.get('caption_cache_rgs', 4)))
         self._index.start()
         # Deterministic virtual ordering over shard/id coordinates; each position
@@ -353,6 +367,7 @@ class BooruLiveSource(SampleSource):
         self._session = requests.Session()
         self._session.verify = False
         self._tar_streams: dict[tuple[str, int], Any] = {}
+        self._essence_shards: dict[int, dict[str, dict]] = {}
 
     def __len__(self) -> int:
         return self.max_samples
@@ -388,6 +403,13 @@ class BooruLiveSource(SampleSource):
             self._cache.clear()
         if index in self._cache:
             return self._cache[index]
+        # Strict per-sample NL selection counter
+        use_nl = (math.floor((index + 1) * self.nl_ratio) > math.floor(index * self.nl_ratio))
+        if use_nl and self.include_essence:
+            sample = self._essence_sample(index)
+            if sample is not None:
+                self._cache[index] = sample
+                return sample
         # Deterministic pick over indexed ids (round-robin across bucket lists).
         with self._index._lock:
             pools = [v for v in self._index._by_bucket.values() if v]
@@ -420,6 +442,75 @@ class BooruLiveSource(SampleSource):
         self._cache[index] = sample
         return sample
 
+    def _essence_shard_url(self, shard: int) -> str:
+        return f'{MIRROR}/datasets/{ESSENCE_REPO}/resolve/main/train-{shard:06d}.tar'
+
+    def _essence_triple(self, shard: int, want_stem: str | None = None):
+        """Stream one essence tar shard and yield complete (stem, img, json, txt) triples."""
+        import json as _json
+        url = self._essence_shard_url(shard)
+        pending: dict[str, dict] = {}
+        with tarfile.open(fileobj=_range_stream(url), mode='r|') as tf:
+            for m in tf:
+                if not m.isfile():
+                    continue
+                name = m.name.rsplit('/', 1)[-1]
+                stem, ext = name.rsplit('.', 1) if '.' in name else (name, '')
+                ext = ext.lower()
+                if want_stem and stem != want_stem:
+                    continue
+                f = tf.extractfile(m)
+                if f is None:
+                    continue
+                raw = f.read()
+                if ext in ('png', 'jpg', 'jpeg', 'webp'):
+                    pending.setdefault(stem, {})['img'] = raw
+                elif ext == 'json':
+                    try:
+                        pending.setdefault(stem, {})['json'] = _json.loads(raw.decode('utf-8', 'ignore'))
+                    except Exception:
+                        pass
+                elif ext == 'txt':
+                    pending.setdefault(stem, {})['txt'] = raw.decode('utf-8', 'ignore')
+                d = pending.get(stem)
+                if d and d.get('img') is not None and (d.get('json') or d.get('txt')):
+                    pending.pop(stem)
+                    yield stem, d
+
+    def _essence_sample(self, index: int) -> Sample | None:
+        """Pick an essence triple, enforcing nl_e621_ratio within NL samples."""
+        use_e621 = (math.floor((self._nl_counter + 1) * self.nl_e621_ratio)
+                    > math.floor(self._nl_counter * self.nl_e621_ratio))
+        self._nl_counter += 1
+        # Deterministic shard among the 48 essence shards
+        for attempt in range(48):
+            shard = (index * 7 + attempt) % 48
+            try:
+                for stem, d in self._essence_triple(shard):
+                    j = d.get('json') or {}
+                    source = str(j.get('source', '')).lower()
+                    is_e621 = ('e621' in source or 'furry' in source)
+                    if use_e621 != is_e621:
+                        continue
+                    caption = (d.get('txt') or j.get('caption') or '').strip()
+                    if not caption:
+                        continue
+                    rating = str(j.get('rating', 's')).lower()
+                    if rating in ('e', 'q', 'explicit', 'questionable'):
+                        caption = 'nsfw, ' + caption
+                    else:
+                        caption = 'safe, ' + caption
+                    ref = f'booru://essence/{shard:06d}/{stem}.png'
+                    self._essence_shards[shard] = self._essence_shards.get(shard, {})
+                    self._essence_shards[shard][stem] = d['img']
+                    return Sample(ref=ref, caption=self.caption_prefix + caption,
+                                  width=0, height=0, frames=1,
+                                  meta={'source': 'essence', 'shard': shard, 'stem': stem,
+                                        'e621': is_e621})
+            except Exception as e:  # noqa: BLE001
+                print(f'[booru-live] essence shard {shard} failed: {type(e).__name__}: {str(e)[:80]}', flush=True)
+        return None
+
     def open_media(self, ref: str):
         """Stream the tar shard containing `ref` over HTTP Range and extract the image."""
         if not ref.startswith('booru://'):
@@ -428,6 +519,21 @@ class BooruLiveSource(SampleSource):
         if len(parts) != 3:
             raise ValueError(f'bad booru ref: {ref}')
         src, shard_s, name = parts[0], int(parts[1]), parts[2]
+        if src == 'essence':
+            stem = name.rsplit('.', 1)[0]
+            raw = self._essence_shards.get(shard_s, {}).pop(stem, None)
+            if raw is None:
+                for _, d in self._essence_triple(shard_s, want_stem=stem):
+                    raw = d.get('img')
+                    break
+            if raw is None:
+                raise FileNotFoundError(f'{ref} not found in essence shard {shard_s}')
+            img = Image.open(io.BytesIO(raw))
+            img.load()
+            if max(img.size) > self.max_side:
+                scale = self.max_side / max(img.size)
+                img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
+            return img.convert('RGB')
         iid = int(name.rsplit('.', 1)[0])
         url = self._index.url(f'{src}_tar', shard=shard_s, data_source=self.data_source)
         with tarfile.open(fileobj=_range_stream(url), mode='r|') as tf:

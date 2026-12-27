@@ -10,7 +10,10 @@ Also included: [`lazy_cache.booru_live`](../lazy_cache/booru_live.py), a
 **standalone** `SampleSource` that streams `danbooru2026` / `gelbooru2026`
 metadata parquet + image tar shards over HTTP Range (inspired by the
 `live_index.py` / `live_stream.py` pattern, with zero dependency on
-YunHui-anime). See `examples/lazy_booru_dataset.toml`.
+YunHui-anime). It also streams `RicemanT/booru-essence-2026-tars` tar
+triples (`<md5>.png/.json/.txt`) for natural-language captions with strict
+per-sample `nl_ratio = 0.35` and `nl_e621_ratio = 0.15` mixing.
+See `examples/lazy_booru_dataset.toml`.
 
 ## How it differs from upstream
 

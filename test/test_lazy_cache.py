@@ -297,3 +297,30 @@ def test_booru_live_source_with_mocked_range(tmp_path):
     monkeypatch.setattr(bl, '_range_stream', lambda url: _local_stream(tar_path))
     assert src.open_media(sample.ref).size == (64, 32)
     monkeypatch.undo()
+
+
+def test_booru_live_essence_nl_ratio(tmp_path):
+    _install_stubs()
+    import lazy_cache.booru_live as bl
+
+    idx = bl._Index(['danbooru2026'], {'sfw': 100, 'nsfw': 0})
+    idx._entries[1001] = ('danbooru2026', 'sfw', 'g', 0)
+    idx._by_bucket['sfw'].append(1001)
+    idx._counts['sfw'] = 1
+    idx._rg_cache[('danbooru2026', 0)] = {1001: 'blue_eyes 1girl'}
+    idx._ready.set()
+
+    monkeypatch = pytest.MonkeyPatch()
+    def _fake_essence_triple(self, shard, want_stem=None):
+        yield 'abc', {'img': b'PNG', 'json': {'source': 'danbooru', 'rating': 'g'},
+                     'txt': 'a natural language description'}
+    monkeypatch.setattr(bl.BooruLiveSource, '_essence_triple', _fake_essence_triple)
+
+    src = bl.BooruLiveSource({'sources': ['danbooru2026'], 'max_samples': 100,
+                              'include_essence': True, 'nl_ratio': 0.35, 'nl_e621_ratio': 0.0})
+    monkeypatch.setattr(src, '_index', idx)
+    nl = sum(1 for i in range(100) if src.get(i).ref.startswith('booru://essence/'))
+    assert nl == 35  # exact 35% strict per-sample ratio
+    assert 'natural language' in next(src.get(i).caption for i in range(100)
+                                       if src.get(i).ref.startswith('booru://essence/'))
+    monkeypatch.undo()

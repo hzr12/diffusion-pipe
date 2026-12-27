@@ -17,6 +17,9 @@ plugin = 'booru_live'
 sources = ['danbooru2026', 'gelbooru2026']
 data_source = 'hf'          # 'hf' (hf-mirror.com) | 'modelscope' (danbooru2026 only)
 buckets = {sfw = 50000, nsfw = 0}
+include_essence = true          # RicemanT/booru-essence-2026-tars 自然语言 caption
+nl_ratio = 0.35                 # 严格样本级 35% NL
+nl_e621_ratio = 0.15            # NL 内 15% e621/furry
 max_samples = 100000       # virtual dataset length (LRU disk usage stays constant)
 max_side = 1024
 seed = 42
