@@ -41,6 +41,16 @@ set `upload_command` to any CLI accepting `<repo_id> <local_path> <path_in_repo>
 A small `latest.json` pointer is also uploaded after each successful artifact,
 containing `kind`, `path_in_repo`, `step`, `sha256`, `created_at`.
 
+## Resume from ModelScope (`./run.sh --resume`)
+
+`auto_upload/resume.py` reads `latest.json` from `MODELSCOPE_REPO` via
+`modelscope.hub.snapshot_download` (with `allow_patterns`, so `latest.json` is
+fetched first and only the referenced checkpoint subtree is downloaded), moves
+DeepSpeed's `global_stepN` contents into `output_dir/<run>/`, and passes
+`--resume_from_checkpoint <run>` to `train.py`. If no `latest.json` exists,
+training starts from scratch. You can override the downloader via
+`MODELSCOPE_RESUME_CMD` (e.g. `modelscope download --model {repo} {path} --local_dir {dst}`).
+
 ## Notes
 
 - Only rank 0 enqueues uploads; in multi-GPU runs the save barriers in `Saver`

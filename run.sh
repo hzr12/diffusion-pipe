@@ -10,7 +10,7 @@
 #   export MODELSCOPE_REPO=your-name/anima-fft            # 上传目标仓库
 #   ./run.sh                  # 全量训练（自动从 ModelScope 下 VAE/Qwen3 + 流式数据）
 #   ./run.sh --steps 50        # 冒烟 50 步
-#   ./run.sh --resume          # 续训
+#   ./run.sh --resume          # 从 ModelScope latest.json 拉最新检查点并续训
 #   ./run.sh --probe           # 只体检环境
 # ==============================================================================
 set -euo pipefail
@@ -219,7 +219,15 @@ EOF
 # ------------------------------------------------------------------------------
 RESUME_ARGS=()
 if [[ "$DO_RESUME" == "1" ]]; then
-  RESUME_ARGS+=(--resume_from_checkpoint)
+  [[ -n "${MODELSCOPE_REPO:-}" ]] || die "--resume 需要 MODELSCOPE_REPO"
+  log "从 ModelScope ($MODELSCOPE_REPO) 拉取最新 checkpoint ..."
+  MS_RUN_NAME="$(MODELSCOPE_REPO="$MODELSCOPE_REPO" OUTPUT_DIR="$OUTPUT_DIR" \
+    python -m auto_upload.resume)"
+  if [[ -n "$MS_RUN_NAME" ]]; then
+    RESUME_ARGS+=(--resume_from_checkpoint "$MS_RUN_NAME")
+  else
+    log "ModelScope 无可用 checkpoint，从零开始"
+  fi
 fi
 STEPS_ARGS=()
 if [[ -n "$STEPS" ]]; then

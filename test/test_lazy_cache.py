@@ -324,3 +324,23 @@ def test_booru_live_essence_nl_ratio(tmp_path):
     assert 'natural language' in next(src.get(i).caption for i in range(100)
                                        if src.get(i).ref.startswith('booru://essence/'))
     monkeypatch.undo()
+
+
+def test_resume_from_modelscope_latest(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import auto_upload.resume as res
+
+    out = tmp_path / 'output'
+    gs = out / 'run1' / 'global_step10'
+    gs.mkdir(parents=True)
+    (gs / 'latest').write_text('global_step10')
+    (gs / 'model.safetensors').write_bytes(b'weights')
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(res, 'read_latest_json', lambda repo, token='': {
+        'path_in_repo': 'run1/global_step10'})
+    monkeypatch.setattr(res, '_snapshot_download', lambda repo, local_dir,
+                        allow_patterns=None, token='': None)
+    assert res.download_checkpoint('hzr12/test', 'run1/global_step10', out) == 'run1'
+    assert (out / 'run1' / 'latest').exists()
+    assert (out / 'run1' / 'model.safetensors').exists()
+    monkeypatch.undo()
