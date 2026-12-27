@@ -1,0 +1,32 @@
+# Form-B lazy LRU dataset config.
+# Use with: deepspeed --num_gpus=1 train.py --deepspeed --lazy_cache --config <main.toml>
+# Main training config must point `dataset = 'examples/lazy_cache_dataset.toml'`.
+
+# Bounded on-disk LRU budget; independent of the virtual dataset size.
+[lazy_cache]
+enabled = true
+max_size_gb = 5.0
+# max_items = 10000        # optional hard cap on cached entries (latents + each TE share this)
+# cache_dir = '/data/dp_lru'  # optional override
+eviction_batch = 16
+
+# Select a sample source.  Built-in: plugin = 'local' (same image + .txt layout
+# as upstream diffusion-pipe).  For a custom streaming source, pass an
+# importable factory, e.g. plugin = 'my_pkg.booru_source:build_source'.
+# The factory receives this entire [source] table and must return a
+# lazy_cache.source.SampleSource instance.
+[source]
+plugin = 'local'
+path = '/data/my_images'
+
+# Standard diffusion-pipe dataset settings (used for bucket geometry).
+resolutions = [512]
+enable_ar_bucket = true
+min_ar = 0.5
+max_ar = 2.0
+num_ar_buckets = 7
+frame_buckets = [1]
+
+[[directory]]
+path = '/data/my_images'
+num_repeats = 1

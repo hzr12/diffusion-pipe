@@ -50,6 +50,7 @@ parser.add_argument('--reset_optimizer_params', action='store_true')
 parser.add_argument('--regenerate_cache', action='store_true', help='Force regenerate cache.')
 parser.add_argument('--cache_only', action='store_true', help='Cache model inputs then exit.')
 parser.add_argument('--trust_cache', action='store_true', help='Load from metadata cache files if they exist, without checking if any fingerprints have changed. Can make loading much faster for large datasets.')
+parser.add_argument('--lazy_cache', action='store_true', help='Use bounded lazy LRU caching (Form B) instead of pre-caching the full dataset. Requires [lazy_cache] / [source] in the dataset config.')
 parser.add_argument('--i_know_what_i_am_doing', action='store_true', help="Skip certain checks and overrides. You may end up using settings that won't work.")
 parser.add_argument('--master_port', type=int, default=29500, help='Master port for distributed training')
 parser.add_argument('--dump_dataset', type=Path, default=None, help='Decode cached latents and dump the dataset to this directory.')
@@ -437,7 +438,12 @@ if __name__ == '__main__':
     caching_batch_size = config.get('caching_batch_size', 1)
     dataset_manager = dataset_util.DatasetManager(model, regenerate_cache=regenerate_cache, trust_cache=args.trust_cache, caching_batch_size=caching_batch_size, keep_models_loaded=args.test_sample)
 
-    train_data = dataset_util.Dataset(dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
+    if args.lazy_cache or dataset_config.get('lazy_cache', {}).get('enabled', False):
+        from lazy_cache.dataset import LazyLRUDataset
+        train_data = LazyLRUDataset(dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
+        train_data.manager = dataset_manager
+    else:
+        train_data = dataset_util.Dataset(dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
     dataset_manager.register(train_data)
 
     eval_data_map = {}
@@ -450,7 +456,12 @@ if __name__ == '__main__':
             config_path = eval_dataset['config']
         with open(config_path) as f:
             eval_dataset_config = toml.load(f)
-        eval_data_map[name] = dataset_util.Dataset(eval_dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
+        if args.lazy_cache or eval_dataset_config.get('lazy_cache', {}).get('enabled', False):
+            from lazy_cache.dataset import LazyLRUDataset
+            eval_data_map[name] = LazyLRUDataset(eval_dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
+            eval_data_map[name].manager = dataset_manager
+        else:
+            eval_data_map[name] = dataset_util.Dataset(eval_dataset_config, model, skip_dataset_validation=args.i_know_what_i_am_doing)
         dataset_manager.register(eval_data_map[name])
 
     # For testing
@@ -520,13 +531,16 @@ if __name__ == '__main__':
         dist.barrier()
         quit()
 
-    dataset_manager.cache()
+    if getattr(train_data, 'is_lazy', False):
+        dataset_manager.cache(lazy=True)
+    else:
+        dataset_manager.cache()
     if args.cache_only:
         quit()
 
     # Free up as much RAM as we can.
     del dataset_manager
-    if config['model'].get('cache_text_embeddings', True) and not args.test_sample:
+    if config['model'].get('cache_text_embeddings', True) and not args.test_sample and not getattr(train_data, 'is_lazy', False):
         # Only ComfyUI-based models, and only if we are caching text embeddings (which most models require).
         model.free_vae_and_te()
 
@@ -850,7 +864,10 @@ if __name__ == '__main__':
     communication_data_type = config['lora']['dtype'] if 'lora' in config else config['model']['dtype']
     model_engine.communication_data_type = communication_data_type
 
-    train_dataloader = dataset_util.PipelineDataLoader(train_data, model_engine, model_engine.gradient_accumulation_steps(), model)
+    train_dataloader = dataset_util.PipelineDataLoader(
+        train_data, model_engine, model_engine.gradient_accumulation_steps(), model,
+        num_dataloader_workers=(0 if getattr(train_data, 'is_lazy', False) else 1),
+    )
     steps_per_epoch = len(train_dataloader) // model_engine.gradient_accumulation_steps()
 
     scheduler_type = config.get('lr_scheduler', 'constant')

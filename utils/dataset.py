@@ -1164,7 +1164,22 @@ class DatasetManager:
     # Use the third-party multiprocess library because HF Datasets uses it for the map() calls.
     # Mix and match native multiprocessing / torch.multiprocessing and multiprocess at your peril! Things can break.
     # In patches.py we register reductions so Tensors sent over Queues and Pipes are efficient just like in torch.multiprocessing.
-    def cache(self, unload_models=True):
+    def cache(self, unload_models=True, lazy=False):
+        if lazy:
+            # Form B: skip pre-caching.  Hand a shared GPU task queue to each
+            # lazy dataset and keep VAE / text encoders loaded in the main process
+            # so on-demand encoding works during training.
+            if is_main_process():
+                manager = mp.Manager()
+                queue = [manager.Queue()]
+            else:
+                queue = [None]
+            torch.distributed.broadcast_object_list(queue, src=0, group=dist.get_world_group())
+            queue = queue[0]
+            for ds in self.datasets:
+                if getattr(ds, 'is_lazy', False):
+                    ds.bind_queue(queue)
+            return
         if is_main_process():
             manager = mp.Manager()
             queue = [manager.Queue()]
