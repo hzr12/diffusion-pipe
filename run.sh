@@ -84,6 +84,17 @@ mkdir -p "$MODEL_DIR" "$OUTPUT_DIR" "$CACHE_DIR" "$ROOT_DIR/configs"
 # 1. 环境自检
 # ------------------------------------------------------------------------------
 log "Python: $(python -V 2>&1)"
+
+# diffusion-pipe 依赖 submodules/ComfyUI (comfy_api, comfy.* 等)。
+# 云机 git clone 如果没带 --recurse-submodules 会在这里失败，自动补齐。
+if [[ ! -d "$ROOT_DIR/submodules/ComfyUI/comfy_api" ]]; then
+  log "初始化 submodules/ComfyUI（首次需要联网）..."
+  git submodule update --init --depth 1 submodules/ComfyUI \
+    || die "无法拉取 submodules/ComfyUI；请手动执行: git submodule update --init --depth 1 submodules/ComfyUI"
+fi
+[[ -d "$ROOT_DIR/submodules/ComfyUI/comfy_api" ]] \
+  || die "submodules/ComfyUI/comfy_api 不存在，请检查 submodule 是否完整"
+
 python - <<'PY' || die "ROCm PyTorch / bf16 不可用（请用 Linux + ROCm 版 torch，不要用 Windows 的 cpu 版）"
 import torch
 assert torch.cuda.is_available(), "torch.cuda.is_available() == False"
