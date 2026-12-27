@@ -46,6 +46,36 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _fingerprint(path: Path) -> str:
+    """Stable content fingerprint for a file or directory.
+
+    Uses sha256 of `model.safetensors` when present (single big weight file),
+    otherwise a fast size+mtime+name digest over the directory.  This gives a
+    distinct key for DeepSpeed `global_stepN` checkpoints that have no
+    `model.safetensors`, preventing duplicate uploads of the same checkpoint.
+    """
+    path = Path(path)
+    h = hashlib.sha256()
+    model = path / 'model.safetensors'
+    if model.is_file():
+        h.update(model.name.encode())
+        h.update(str(model.stat().st_size).encode())
+        h.update(_sha256_file(model).encode())
+        return h.hexdigest()
+    if path.is_file():
+        h.update(path.name.encode())
+        h.update(str(path.stat().st_size).encode())
+        h.update(_sha256_file(path).encode())
+        return h.hexdigest()
+    if not path.is_dir():
+        return ''
+    for p in sorted(path.iterdir(), key=lambda x: x.name):
+        if p.is_file():
+            st = p.stat()
+            h.update(f'{p.name}:{st.st_size}:{st.st_mtime_ns}\n'.encode())
+    return h.hexdigest()
+
+
 @dataclass
 class UploadTask:
     local_path: Path
@@ -181,15 +211,18 @@ class UploadManager:
     """
 
     def __init__(self, cfg: UploadConfig, uploader: ModelScopeUploader | Any,
-                 on_latest: Callable[[], UploadTask | None]):
+                 on_latest: Callable[[], UploadTask | None],
+                 on_latest_checkpoint: Callable[[], UploadTask | None] | None = None):
         self.cfg = cfg
         self.uploader = uploader
         self.on_latest = on_latest
+        self.on_latest_checkpoint = on_latest_checkpoint
         self._queue: 'queue.Queue[UploadTask | None]' = __import__('queue').Queue()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name='auto-upload', daemon=True)
         self._thread.start()
         self._last_done_key: tuple[str, str] | None = None
+        self._done_keys: set[tuple[str, str]] = set()
         self._last_periodic = time.monotonic()
         self._hooks_installed = False
         self.install_exit_hooks()
@@ -214,7 +247,7 @@ class UploadManager:
 
     def enqueue(self, task: UploadTask, wait: bool = False) -> None:
         key = (task.path_in_repo, task.sha256)
-        if key == self._last_done_key:
+        if key in self._done_keys or key == self._last_done_key:
             return
         self._queue.put(task)
         if wait:
@@ -245,13 +278,19 @@ class UploadManager:
                 self._queue.task_done()
                 break
             key = (task.path_in_repo, task.sha256)
-            if key == self._last_done_key:
+            if key in self._done_keys or key == self._last_done_key:
                 self._queue.task_done()
                 continue
             try:
                 self.uploader.upload(task)
-                if self.cfg.include_latest_json:
+                # Only a DeepSpeed checkpoint (or a model when no checkpoint
+                # provider exists) may update latest.json, so --resume always
+                # points to a restorable checkpoint rather than a plain model.
+                if self.cfg.include_latest_json and (
+                    task.kind == 'checkpoint' or self.on_latest_checkpoint is None
+                ):
                     self._write_latest(task)
+                self._done_keys.add(key)
                 self._last_done_key = key
                 print(f'[auto-upload] uploaded {task.kind} {task.path_in_repo} (step={task.step})', flush=True)
             except Exception as e:  # noqa: BLE001 - never crash training on upload failure
@@ -294,8 +333,27 @@ class UploadManager:
 
 
 def build_upload_manager(config: dict[str, Any], args: Any,
-                          on_latest: Callable[[], UploadTask | None]) -> UploadManager | None:
+                          on_latest: Callable[[], UploadTask | None],
+                          on_latest_checkpoint: Callable[[], UploadTask | None] | None = None) -> UploadManager | None:
     cfg = UploadConfig.from_config(config, args)
     if cfg is None:
         return None
-    return UploadManager(cfg, ModelScopeUploader(cfg), on_latest)
+    return UploadManager(cfg, ModelScopeUploader(cfg), on_latest, on_latest_checkpoint)
+
+
+def _latest_artifact(config: dict[str, Any], run_dir: str | Path) -> UploadTask | None:
+    """Return the most recently modified completed artifact under output_dir."""
+    items = []
+    for pattern in ('*/epoch*', '*/step*', '*/global_step*'):
+        for p in Path(config['output_dir']).glob(pattern):
+            if p.is_dir():
+                items.append(p)
+    if not items:
+        return None
+    latest = max(items, key=lambda p: p.stat().st_mtime)
+    name = latest.name
+    rel = f'{latest.parent.name}/{name}'.lstrip('/')
+    step = int(''.join(c for c in name if c.isdigit()) or 0)
+    return UploadTask(local_path=latest, path_in_repo=rel,
+                      kind='checkpoint' if name.startswith('global_step') else 'model',
+                      step=step, sha256=_fingerprint(latest))

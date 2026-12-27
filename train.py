@@ -936,13 +936,9 @@ if __name__ == '__main__':
     upload_cfg = uploader_mod.UploadConfig.from_config(config, args)
     if upload_cfg is not None:
         def _latest_artifact():
+            return uploader_mod._latest_artifact(config, run_dir)
+        def _latest_checkpoint():
             items = []
-            for p in Path(config['output_dir']).glob('*/epoch*'):
-                if p.is_dir():
-                    items.append(p)
-            for p in Path(config['output_dir']).glob('*/step*'):
-                if p.is_dir():
-                    items.append(p)
             for p in Path(config['output_dir']).glob('*/global_step*'):
                 if p.is_dir():
                     items.append(p)
@@ -950,15 +946,15 @@ if __name__ == '__main__':
                 return None
             latest = max(items, key=lambda p: p.stat().st_mtime)
             name = latest.name
-            rel = f'{run_dir.name}/{name}'
+            rel = f'{latest.parent.name}/{name}'
             if rel.startswith('/'):
                 rel = rel.lstrip('/')
-            sha = uploader_mod._sha256_file(latest / 'model.safetensors') if (latest / 'model.safetensors').exists() else ''
+            sha = uploader_mod._fingerprint(latest)
             step = int(''.join(c for c in name if c.isdigit()) or 0)
             return UploadTask(local_path=latest, path_in_repo=rel,
-                              kind='checkpoint' if name.startswith('global_step') else 'model',
+                              kind='checkpoint',
                               step=step, sha256=sha)
-        upload_manager = build_upload_manager(config, args, _latest_artifact)
+        upload_manager = build_upload_manager(config, args, _latest_artifact, _latest_checkpoint)
         saver.upload_manager = upload_manager
         if is_main_process():
             print(f'[auto-upload] enabled -> {upload_cfg.repo_id} every {upload_cfg.upload_interval_minutes} min + on save/exit', flush=True)

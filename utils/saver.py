@@ -141,6 +141,9 @@ class Saver:
             rel = f'{self.save_root.name}/{Path(local_dir).name}'
             sha_file = Path(local_dir) / 'model.safetensors'
             sha = _sha256_file(sha_file) if sha_file.exists() else ''
+            if not sha:
+                from auto_upload.uploader import _fingerprint
+                sha = _fingerprint(local_dir)
             import time as _time
             mgr.enqueue(UploadTask(
                 local_path=Path(local_dir), path_in_repo=rel, kind=kind,

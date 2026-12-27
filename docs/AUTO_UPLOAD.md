@@ -41,6 +41,13 @@ set `upload_command` to any CLI accepting `<repo_id> <local_path> <path_in_repo>
 A small `latest.json` pointer is also uploaded after each successful artifact,
 containing `kind`, `path_in_repo`, `step`, `sha256`, `created_at`.
 
+Deduplication uses `_fingerprint()` (sha256 of `model.safetensors` when present,
+otherwise size+mtime digest of the directory), so identical DeepSpeed
+`global_stepN` checkpoints are **not** uploaded repeatedly by the save hook,
+periodic sweep and exit drain. `latest.json` is only updated when a
+**DeepSpeed checkpoint** (`kind='checkpoint'`) finishes uploading, so
+`--resume` always restores optimizer/scheduler state rather than a plain model.
+
 ## Resume from ModelScope (`./run.sh --resume`)
 
 `auto_upload/resume.py` reads `latest.json` from `MODELSCOPE_REPO` via

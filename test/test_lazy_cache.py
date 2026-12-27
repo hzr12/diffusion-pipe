@@ -344,3 +344,37 @@ def test_resume_from_modelscope_latest(tmp_path):
     assert (out / 'run1' / 'latest').exists()
     assert (out / 'run1' / 'model.safetensors').exists()
     monkeypatch.undo()
+
+
+def test_auto_upload_fingerprint_and_latest_checkpoint_only(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import auto_upload.uploader as up
+
+    gs = tmp_path / 'output' / 'run1' / 'global_step10'
+    gs.mkdir(parents=True)
+    (gs / 'latest').write_text('global_step10')
+    (gs / 'model.safetensors').write_bytes(b'x')
+    fp1 = up._fingerprint(gs)
+    assert fp1 and len(fp1) == 64
+    (gs / 'model.safetensors').write_bytes(b'xyz')
+    assert up._fingerprint(gs) != fp1  # content/mtime change -> distinct key
+
+    uploaded_latest = []
+    class FakeUploader:
+        def upload(self, task):
+            uploaded_latest.append(task.path_in_repo)
+    cfg = up.UploadConfig(repo_id='hzr12/test', upload_interval_minutes=0)
+    cfg.include_latest_json = True
+    model_task = up.UploadTask(local_path=gs, path_in_repo='run1/epoch1', kind='model', sha256='a')
+    ckpt_task = up.UploadTask(local_path=gs, path_in_repo='run1/global_step10',
+                              kind='checkpoint', sha256='b')
+    mgr = up.UploadManager(cfg, FakeUploader(), lambda: model_task,
+                           on_latest_checkpoint=lambda: ckpt_task)
+    mgr.enqueue(model_task, wait=True)
+    assert uploaded_latest == ['run1/epoch1']  # model uploaded, latest.json NOT updated
+    mgr.enqueue(ckpt_task, wait=True)
+    assert uploaded_latest[-2:] == ['run1/global_step10', 'latest.json']
+    # Duplicate enqueue of the same checkpoint is ignored.
+    mgr.enqueue(ckpt_task, wait=True)
+    assert len(uploaded_latest) == 3
+    mgr.shutdown()
