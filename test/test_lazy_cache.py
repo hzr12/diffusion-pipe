@@ -6,6 +6,7 @@ the tests run anywhere with PyTorch + Pillow + numpy, without a GPU or models.
 
 import importlib.util
 import io
+import tarfile
 import sys
 import types
 from pathlib import Path
@@ -17,8 +18,12 @@ from PIL import Image
 
 
 def _install_stubs():
+    repo = str(Path(__file__).resolve().parents[1])
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
     """Install minimal stubs for upstream modules imported by utils.dataset."""
     names = [
+        'utils',
         'deepspeed', 'deepspeed.utils', 'deepspeed.utils.logging', 'deepspeed.comm',
         'deepspeed.comm.comm', 'datasets', 'datasets.fingerprint', 'multiprocess',
         'imageio', 'comfy_api', 'comfy_api.latest', 'comfy', 'comfy.model_management',
@@ -36,8 +41,9 @@ def _install_stubs():
     for name in ['deepspeed', 'deepspeed.utils', 'deepspeed.comm', 'datasets',
                  'multiprocess', 'comfy_api', 'comfy', 'torchvision',
                  'torchvision.transforms', 'diffusers', 'accelerate', 'peft',
-                 'safetensors', 'comfy.utils']:
+                 'safetensors', 'comfy.utils', 'utils']:
         sys.modules[name].__path__ = []
+    sys.modules['utils'].__path__ = [str(Path(__file__).resolve().parents[1] / 'utils')]
     sys.modules['deepspeed.utils.logging'].logger = types.SimpleNamespace(warning=lambda *a, **k: None)
     sys.modules['deepspeed.comm'].get_world_group = lambda: None
     sys.modules['deepspeed.comm'].is_initialized = lambda: False
@@ -62,8 +68,8 @@ def _install_stubs():
 
 def _load_package():
     repo = Path(__file__).resolve().parents[1]
-    sys.path.insert(0, str(repo))
     _install_stubs()
+    sys.path.insert(0, str(repo))
     from lazy_cache.cache import LazyCache
     from lazy_cache.source import Sample, SampleSource, register_source, get_source
     from lazy_cache.dataset import LazyLRUDataset, _sample_size
@@ -215,3 +221,79 @@ def test_lazy_dataset_bucketing_and_compute(tmp_path):
     before = len(q.tasks)
     ds[0]
     assert len(q.tasks) == before
+
+
+def test_auto_upload_manager_periodic_exit_and_dedup(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from auto_upload.uploader import UploadConfig, UploadManager, UploadTask
+
+    uploaded = []
+
+    class FakeUploader:
+        def upload(self, task):
+            uploaded.append((task.path_in_repo, task.sha256))
+
+    cfg = UploadConfig(repo_id='hzr12/test', upload_interval_minutes=0)
+    cfg.include_latest_json = False
+    tasks = [UploadTask(local_path=tmp_path / 'global_step10', path_in_repo='run/global_step10',
+                        kind='checkpoint', step=10, sha256='abc')]
+    mgr = UploadManager(cfg, FakeUploader(), lambda: tasks[0])
+    mgr.enqueue(tasks[0], wait=True)
+    assert uploaded == [('run/global_step10', 'abc')]
+    # Duplicate enqueue with same sha256 must be ignored.
+    mgr.enqueue(tasks[0], wait=True)
+    assert len(uploaded) == 1
+    # Exit drain must upload nothing new if nothing changed.
+    mgr.shutdown()
+    assert len(uploaded) == 1
+
+
+def test_booru_live_source_with_mocked_range(tmp_path):
+    _install_stubs()
+    import lazy_cache.booru_live as bl
+    from lazy_cache.source import get_source
+
+    class FakeHTTPRange(io.RawIOBase):
+        def __init__(self, url):
+            self.url = url
+            self.pos = 0
+            self.data = b''
+        def readable(self):
+            return True
+        def seekable(self):
+            return True
+        def seek(self, off, whence=0):
+            self.pos = off
+            return self.pos
+        def read(self, n=-1):
+            return b''
+
+    # Index parquet + caption fetches are stubbed; no network needed.
+    idx = bl._Index(['danbooru2026'], {'sfw': 10, 'nsfw': 0})
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(bl, '_HTTPRange', FakeHTTPRange)
+    idx._entries[1001] = ('danbooru2026', 'sfw', 'g', 0)
+    idx._by_bucket['sfw'].append(1001)
+    idx._counts['sfw'] = 1
+    idx._rg_cache[( 'danbooru2026', 0)] = {1001: 'blue_eyes 1girl'}
+    idx._ready.set()
+
+    src = bl.BooruLiveSource({'sources': ['danbooru2026'], 'max_samples': 2})
+    monkeypatch.setattr(src, '_index', idx)
+    sample = src.get(0)
+    assert sample.ref == 'booru://danbooru2026/0001/1001.webp'
+    assert 'blue eyes' in sample.caption.lower()
+    assert sample.meta['id'] == 1001
+    # open_media with a local tar file builds a valid PIL image.
+    tar_path = tmp_path / '0001.tar'
+    img_bytes = io.BytesIO()
+    Image.new('RGB', (64, 32), (200, 100, 50)).save(img_bytes, format='PNG')
+    with tarfile.open(tar_path, 'w') as tf:
+        info = tarfile.TarInfo('0001/1001.webp')
+        info.size = len(img_bytes.getvalue())
+        tf.addfile(info, io.BytesIO(img_bytes.getvalue()))
+    def _local_stream(path):
+        return open(path, 'rb')
+    monkeypatch.setattr(bl, '_range_stream', lambda url: _local_stream(tar_path))
+    assert src.open_media(sample.ref).size == (64, 32)
+    monkeypatch.undo()

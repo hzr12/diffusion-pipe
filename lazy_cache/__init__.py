@@ -11,6 +11,7 @@ Public API:
 from .cache import LazyCache, LazyCacheStats
 from .dataset import LazyLRUDataset, LazySizeBucketDataset
 from .source import SampleSource, register_source, get_source
+from . import booru_live  # registers the 'booru_live' streaming source
 
 __all__ = [
     'LazyCache',
@@ -20,4 +21,5 @@ __all__ = [
     'SampleSource',
     'register_source',
     'get_source',
+    'booru_live',
 ]

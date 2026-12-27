@@ -83,6 +83,7 @@ class Saver:
             self.model.save_adapter(save_dir, state_dict)
             shutil.copy(self.args.config, save_dir)
             shutil.rmtree(tmp_dir)
+        self._notify_upload(save_dir, 'model')
 
     def save_full_model(self, name):
         dp_id = self.model_engine.grid.get_data_parallel_rank()
@@ -106,6 +107,7 @@ class Saver:
             self.model.save_model(save_dir, state_dict)
             shutil.copy(self.args.config, save_dir)
             shutil.rmtree(tmp_dir)
+        self._notify_upload(save_dir, 'model')
 
     def save_model(self, name):
         if is_main_process():
@@ -126,6 +128,26 @@ class Saver:
             save_latest=True,
             exclude_frozen_parameters=True
         )
+        ckpt_dir = self.save_root / f'global_step{step}'
+        if ckpt_dir.exists():
+            self._notify_upload(ckpt_dir, 'checkpoint', step=step)
+
+    def _notify_upload(self, local_dir, kind, step=0):
+        mgr = getattr(self, 'upload_manager', None)
+        if mgr is None or not is_main_process():
+            return
+        try:
+            from auto_upload.uploader import UploadTask, _sha256_file
+            rel = f'{self.save_root.name}/{Path(local_dir).name}'
+            sha_file = Path(local_dir) / 'model.safetensors'
+            sha = _sha256_file(sha_file) if sha_file.exists() else ''
+            import time as _time
+            mgr.enqueue(UploadTask(
+                local_path=Path(local_dir), path_in_repo=rel, kind=kind,
+                step=step, sha256=sha, created_at=_time.time(),
+            ))
+        except Exception as e:  # noqa: BLE001 - upload errors must never kill training
+            print(f'[auto-upload] enqueue failed for {local_dir}: {type(e).__name__}: {e}', flush=True)
 
     def process_epoch(self, epoch, step, examples):
         checkpointed, saved = False, False
@@ -172,6 +194,9 @@ class Saver:
 
         if should_manually_quit:
             print('Manually quitting')
+            mgr = getattr(self, 'upload_manager', None)
+            if mgr is not None:
+                mgr.shutdown()
             sys.exit()
 
         return checkpointed, saved

@@ -51,6 +51,8 @@ parser.add_argument('--regenerate_cache', action='store_true', help='Force regen
 parser.add_argument('--cache_only', action='store_true', help='Cache model inputs then exit.')
 parser.add_argument('--trust_cache', action='store_true', help='Load from metadata cache files if they exist, without checking if any fingerprints have changed. Can make loading much faster for large datasets.')
 parser.add_argument('--lazy_cache', action='store_true', help='Use bounded lazy LRU caching (Form B) instead of pre-caching the full dataset. Requires [lazy_cache] / [source] in the dataset config.')
+parser.add_argument('--upload_repo', default=None, help='ModelScope repo id for automatic checkpoint/model uploads (e.g. user/my-run). Can also be set in [auto_upload] repo_id or MODELSCOPE_REPO.')
+parser.add_argument('--upload_interval', type=float, default=None, help='Override [auto_upload] upload_interval_minutes.')
 parser.add_argument('--i_know_what_i_am_doing', action='store_true', help="Skip certain checks and overrides. You may end up using settings that won't work.")
 parser.add_argument('--master_port', type=int, default=29500, help='Master port for distributed training')
 parser.add_argument('--dump_dataset', type=Path, default=None, help='Decode cached latents and dump the dataset to this directory.')
@@ -928,6 +930,41 @@ if __name__ == '__main__':
     tb_writer = SummaryWriter(log_dir=run_dir) if is_main_process() else None
     saver = utils.saver.Saver(args, config, is_adapter, run_dir, model, train_dataloader, model_engine, pipeline_model)
 
+    # Optional automatic ModelScope uploads: periodic + on every save + on exit.
+    from auto_upload import build_upload_manager, UploadTask
+    import auto_upload.uploader as uploader_mod
+    upload_cfg = uploader_mod.UploadConfig.from_config(config, args)
+    if upload_cfg is not None:
+        def _latest_artifact():
+            items = []
+            for p in Path(config['output_dir']).glob('*/epoch*'):
+                if p.is_dir():
+                    items.append(p)
+            for p in Path(config['output_dir']).glob('*/step*'):
+                if p.is_dir():
+                    items.append(p)
+            for p in Path(config['output_dir']).glob('*/global_step*'):
+                if p.is_dir():
+                    items.append(p)
+            if not items:
+                return None
+            latest = max(items, key=lambda p: p.stat().st_mtime)
+            name = latest.name
+            rel = f'{run_dir.name}/{name}'
+            if rel.startswith('/'):
+                rel = rel.lstrip('/')
+            sha = uploader_mod._sha256_file(latest / 'model.safetensors') if (latest / 'model.safetensors').exists() else ''
+            step = int(''.join(c for c in name if c.isdigit()) or 0)
+            return UploadTask(local_path=latest, path_in_repo=rel,
+                              kind='checkpoint' if name.startswith('global_step') else 'model',
+                              step=step, sha256=sha)
+        upload_manager = build_upload_manager(config, args, _latest_artifact)
+        saver.upload_manager = upload_manager
+        if is_main_process():
+            print(f'[auto-upload] enabled -> {upload_cfg.repo_id} every {upload_cfg.upload_interval_minutes} min + on save/exit', flush=True)
+    else:
+        upload_manager = None
+
     disable_block_swap_for_eval = config.get('disable_block_swap_for_eval', False)
     if config['eval_before_first_step'] and not resume_from_checkpoint:
         evaluate(model, model_engine, eval_dataloaders, tb_writer, 0, config['eval_gradient_accumulation_steps'], disable_block_swap_for_eval)
@@ -982,6 +1019,8 @@ if __name__ == '__main__':
             epoch = new_epoch
 
         checkpointed, saved = saver.process_step(step, examples)
+        if upload_manager is not None and is_main_process():
+            upload_manager.maybe_periodic()
         if 'max_steps' in config and step >= config['max_steps']:
             final_model_name = f'step{step}'
             break

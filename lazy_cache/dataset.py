@@ -260,6 +260,9 @@ class LazyLRUDataset(Dataset):
     def bind_queue(self, manager_queue):
         """Called by DatasetManager.cache(lazy=True) to attach the GPU task queue."""
         self.lazy_queue = manager_queue
+        warmup = getattr(self.source, 'warmup', None)
+        if warmup is not None:
+            warmup(int(self.dataset_config.get('lazy_cache', {}).get('warmup_samples', 128)))
         self._bucket_samples(self.manager)
 
     def _bucket_samples(self, manager):

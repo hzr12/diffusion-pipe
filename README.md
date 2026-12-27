@@ -4,8 +4,10 @@ A pipeline parallel training script for diffusion models.
 > **hzr12 fork — Form-B lazy LRU caching.** This fork adds `--lazy_cache`:
 > bounded on-disk LRU caching with a pluggable `[source]` interface, so
 > streaming / very large datasets can be trained without pre-caching every
-> sample on disk. See [docs/LAZY_CACHE.md](docs/LAZY_CACHE.md) and
-> [examples/lazy_cache_dataset.toml](examples/lazy_cache_dataset.toml).
+> sample on disk, plus a standalone `booru_live` streaming source for
+> danbooru2026 / gelbooru2026 and automatic ModelScope uploads on save,
+> timer, and process exit. See [docs/LAZY_CACHE.md](docs/LAZY_CACHE.md),
+> [docs/AUTO_UPLOAD.md](docs/AUTO_UPLOAD.md), and the `examples/lazy_*.toml`.
 
 Models supported: SDXL, Flux, LTX-Video, HunyuanVideo (t2v), Cosmos, Lumina Image 2.0, Wan2.1 (t2v and i2v), Chroma, HiDream, Stable Diffusion 3, Cosmos-Predict2, OmniGen2, Flux Kontext, Wan2.2, Qwen-Image, Qwen-Image-Edit, HunyuanImage-2.1, AuraFlow, Z-Image, HunyuanVideo-1.5, Flux 2 (Dev and Klein), Anima, Ernie-Image, LTX 2.3, Ideogram4, Krea 2, MiniMax H3, Qwen-Image-2.1, MOSS-Image, MiniMax-H3-Image.
 

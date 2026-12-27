@@ -6,6 +6,12 @@ whole dataset) and kept in a bounded on-disk SQLite+file LRU.  Disk usage is
 constant (`max_size_gb`), so a virtually unbounded sample source can be trained
 on a small workspace disk.
 
+Also included: [`lazy_cache.booru_live`](../lazy_cache/booru_live.py), a
+**standalone** `SampleSource` that streams `danbooru2026` / `gelbooru2026`
+metadata parquet + image tar shards over HTTP Range (inspired by the
+`live_index.py` / `live_stream.py` pattern, with zero dependency on
+YunHui-anime). See `examples/lazy_booru_dataset.toml`.
+
 ## How it differs from upstream
 
 | | Upstream | `--lazy_cache` |
