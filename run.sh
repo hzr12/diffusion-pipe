@@ -89,6 +89,7 @@ log "Python: $(python -V 2>&1)"
 # 云机 git clone 如果没带 --recurse-submodules 会在这里失败，自动补齐。
 if [[ ! -d "$ROOT_DIR/submodules/ComfyUI/comfy_api" ]]; then
   log "初始化 submodules/ComfyUI（首次需要联网）..."
+  git submodule sync -- submodules/ComfyUI >/dev/null 2>&1 || true
   git submodule update --init --depth 1 submodules/ComfyUI \
     || die "无法拉取 submodules/ComfyUI；请手动执行: git submodule update --init --depth 1 submodules/ComfyUI"
 fi
