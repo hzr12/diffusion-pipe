@@ -67,3 +67,27 @@ training starts from scratch. You can override the downloader via
   `[auto-upload] uploaded ...` in the log.
 - ModelScope auto-creates a missing repo as public when using the CLI; this
   module calls `create_model(..., visibility=PRIVATE)` when `private = true`.
+
+## Run log upload on exit (any status)
+
+`run.sh` wraps the whole run with `auto_upload.run_log`: stdout/stderr are
+streamed to `logs/run_<YYYYMMDD_HHMMSS>_<pid>.log` in real time, and when the
+run exits — success, training error, `die()`/`set -e` failure, Ctrl+C,
+SIGTERM/HUP, or even if the command cannot be started — a footer
+`[run-log] finished ... exit_code=N status=success|failed signals=...` is
+appended and the complete log is uploaded to `<MODELSCOPE_REPO>:logs/<file>.log`.
+Upload failure is logged but never changes the training exit code. No extra
+config is required: repo/token come from `MODELSCOPE_REPO` / `MODELSCOPE_TOKEN`
+(or `[auto_upload]` in the training TOML).
+
+Manual usage:
+
+```bash
+python -u -m auto_upload.run_log --log logs/run_x.log --config configs/anima_fft.toml -- bash run.sh
+python -m auto_upload.run_log --log logs/run_x.log --upload-only   # re-upload an existing log
+```
+
+Environment: `MODELSCOPE_LOG_DIR` (remote dir, default `logs`),
+`MODELSCOPE_UPLOAD_LOG=0` (disable upload, keep local log), `RUN_LOG`
+(override local path). Logs are uploaded as separate commits to the same
+ModelScope repo; they do NOT update `latest.json` (checkpoint pointer).

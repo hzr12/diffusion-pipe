@@ -78,7 +78,25 @@ export PYTHONUNBUFFERED=1
 export TOKENIZERS_PARALLELISM=false
 # graceful stop: touch $OUTPUT_DIR/save_quit (auto-upload drains on exit)
 
-mkdir -p "$MODEL_DIR" "$OUTPUT_DIR" "$CACHE_DIR" "$ROOT_DIR/configs"
+# ------------------------------------------------------------------------------
+# 0.5 本次运行日志：无论成功/失败/异常退出（含 Ctrl+C、SIGTERM），退出后都上传到 ModelScope
+#     由 auto_upload.run_log 监督整次运行：tee 到 logs/run_<时间戳>.log，
+#     退出时把完整日志上传到 <MODELSCOPE_REPO>:logs/<文件名>（失败不影响退出码）。
+# ------------------------------------------------------------------------------
+if [[ "${DIFFUSION_PIPE_RUN_LOG_WRAPPED:-0}" != "1" ]]; then
+  RUN_LOG="${RUN_LOG:-$ROOT_DIR/logs/run_$(date +%Y%m%d_%H%M%S)_$$.log}"
+  export DIFFUSION_PIPE_RUN_LOG_WRAPPED=1
+  export RUN_LOG
+  if python -c "import tomllib" >/dev/null 2>&1; then
+    exec python -u -m auto_upload.run_log --log "$RUN_LOG" --config "$CONFIG_MAIN" -- bash "$0" "$@"
+  else
+    log "WARN: python/tomllib 不可用，跳过 run_log 监督与退出上传（仍写 $LOG_FILE）"
+  fi
+fi
+RUN_LOG="${RUN_LOG:-$ROOT_DIR/logs/run_$(date +%Y%m%d_%H%M%S).log}"
+log "run log     : $RUN_LOG (uploaded to ModelScope on exit)"
+
+mkdir -p "$MODEL_DIR" "$OUTPUT_DIR" "$CACHE_DIR" "$ROOT_DIR/configs" "$ROOT_DIR/logs"
 
 # ------------------------------------------------------------------------------
 # 1. 环境自检
@@ -88,10 +106,15 @@ log "Python: $(python -V 2>&1)"
 # diffusion-pipe 依赖 submodules/ComfyUI (comfy_api, comfy.* 等)。
 # 云机 git clone 如果没带 --recurse-submodules 会在这里失败，自动补齐。
 if [[ ! -d "$ROOT_DIR/submodules/ComfyUI/comfy_api" ]]; then
-  log "初始化 submodules/ComfyUI（首次需要联网）..."
-  git submodule sync -- submodules/ComfyUI >/dev/null 2>&1 || true
-  git submodule update --init --depth 1 submodules/ComfyUI \
-    || die "无法拉取 submodules/ComfyUI；请手动执行: git submodule update --init --depth 1 submodules/ComfyUI"
+  log "初始化 submodules/ComfyUI（首次需要联网，自动尝试多个 GitHub 镜像）..."
+  if [[ -f "$ROOT_DIR/scripts/init_submodules.sh" ]]; then
+    bash "$ROOT_DIR/scripts/init_submodules.sh" submodules/ComfyUI \
+      || die "无法拉取 submodules/ComfyUI；可设置 GITHUB_MIRRORS 后重试 scripts/init_submodules.sh"
+  else
+    git submodule sync -- submodules/ComfyUI >/dev/null 2>&1 || true
+    git submodule update --init --depth 1 submodules/ComfyUI \
+      || die "无法拉取 submodules/ComfyUI；请手动执行: git submodule update --init --depth 1 submodules/ComfyUI"
+  fi
 fi
 [[ -d "$ROOT_DIR/submodules/ComfyUI/comfy_api" ]] \
   || die "submodules/ComfyUI/comfy_api 不存在，请检查 submodule 是否完整"
@@ -178,7 +201,7 @@ eps = 1e-8
 
 [auto_upload]
 repo_id = '${MODELSCOPE_REPO:-}'
-token = '${MODELSCOPE_TOKEN:-}'
+# token 只从环境变量 MODELSCOPE_TOKEN 读取，不写入文件（避免被上传/误提交）
 upload_interval_minutes = $UPLOAD_INTERVAL
 private = true
 max_workers = 4
