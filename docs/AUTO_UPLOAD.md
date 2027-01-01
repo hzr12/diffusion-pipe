@@ -52,11 +52,17 @@ periodic sweep and exit drain. `latest.json` is only updated when a
 
 `auto_upload/resume.py` reads `latest.json` from `MODELSCOPE_REPO` via
 `modelscope.hub.snapshot_download` (with `allow_patterns`, so `latest.json` is
-fetched first and only the referenced checkpoint subtree is downloaded), moves
-DeepSpeed's `global_stepN` contents into `output_dir/<run>/`, and passes
-`--resume_from_checkpoint <run>` to `train.py`. If no `latest.json` exists,
-training starts from scratch. You can override the downloader via
-`MODELSCOPE_RESUME_CMD` (e.g. `modelscope download --model {repo} {path} --local_dir {dst}`).
+fetched first and only the referenced checkpoint subtree is downloaded),
+recreates DeepSpeed's layout (`output_dir/<run>/latest` pointer +
+`output_dir/<run>/global_stepN/...`) and passes `--resume_from_checkpoint <run>`
+to `train.py`. If no `latest.json` exists, training starts from scratch. You can
+override the downloader via `MODELSCOPE_RESUME_CMD` (e.g. `modelscope download
+--model {repo} {path} --local_dir {dst}`). Dataset-type repos are supported via
+`MODELSCOPE_REPO_TYPE=dataset`. Diagnostics go to stderr, so
+`python -m auto_upload.resume` prints only the run name on stdout.
+
+Saved checkpoints include a copy of the training config; secret values
+(`token`, `api_key`, `secret`, `password`) are blanked in that copy.
 
 ## Notes
 

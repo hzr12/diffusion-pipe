@@ -2,13 +2,14 @@
 
 Inspired by (but independent of) the live_index / live_stream pattern: a
 background thread scans danbooru2026 / gelbooru2026 metadata parquet over
-HTTP Range (zero disk, ~55MB RAM for 11.7M ids), captions are fetched lazily
-per row group with an LRU, and images are read on demand from the WebDataset
-tar shards via Range-capable streaming HTTP.
+HTTP Range (zero disk), captions are fetched lazily per row group with an LRU,
+and images are read on demand from the WebDataset tar shards via Range-capable
+HTTP streaming (tar member index built once per shard, then only the requested
+member's bytes are fetched).
 
 This module has NO dependency on any project other than diffusion-pipe's own
 lazy_cache plugin interface; third-party deps are `requests`, `pyarrow`,
-`Pillow` (all optional/standard in training environments).
+`Pillow`.
 
 [source] config keys:
     plugin = 'booru_live'   (or 'lazy_cache.booru_live:build_source')
@@ -24,6 +25,7 @@ lazy_cache plugin interface; third-party deps are `requests`, `pyarrow`,
 from __future__ import annotations
 
 import io
+import json as _json
 import math
 import os
 import random
@@ -45,6 +47,7 @@ DANBOORU_REPO = 'nyanko-devs/danbooru2026'
 GELBOORU_REPO = 'nyanko-devs/gelbooru2026'
 MS_DANBOORU = 'mirror013/danbooru2026'
 ESSENCE_REPO = 'RicemanT/booru-essence-2026-tars'
+ESSENCE_SHARDS = 48
 
 _SFW = {'g', 'general', 's', 'sensitive'}
 _NSFW = {'q', 'questionable', 'e', 'explicit'}
@@ -52,6 +55,18 @@ MINOR_TAG_BLOCKLIST = {
     'loli', 'lolicon', 'shota', 'shotacon', 'child', 'childlike', 'toddler',
     'infant', 'underage', 'baby', 'elementary_school', 'kindergarten', 'preschool',
 }
+
+
+def _tls_verify() -> bool:
+    # Secure by default. Set BOORU_LIVE_TLS_VERIFY=0 only for a trusted mirror
+    # with broken certificate chains.
+    return os.environ.get('BOORU_LIVE_TLS_VERIFY', '1').lower() not in ('0', 'false', 'no', 'off')
+
+
+def _session() -> requests.Session:
+    s = requests.Session()
+    s.verify = _tls_verify()
+    return s
 
 
 def _ms_url(repo_id: str, path: str) -> str:
@@ -92,16 +107,31 @@ def tags_to_caption(tags, rating: str = 's', max_chars: int = 600) -> str:
 
 
 class _HTTPRange(io.RawIOBase):
-    """Seekable read-only HTTP Range file object for pyarrow.parquet."""
+    """Seekable read-only HTTP Range file object (used by pyarrow / tarfile).
+
+    Handles servers that ignore the Range header (status 200) by slicing the
+    returned body, and validates that a partial response actually starts at
+    ``self.pos``.
+    """
 
     def __init__(self, url: str, timeout: float = 120.0):
-        self.s = requests.Session()
-        self.s.verify = False
+        self.s = _session()
         r = self.s.head(url, allow_redirects=True, timeout=60)
         if r.status_code >= 400:
             raise IOError(f'HEAD {url} -> {r.status_code}')
         self.url = r.url
-        self.size = int(r.headers.get('Content-Length', 0))
+        self.size = int(r.headers.get('Content-Length', 0) or 0)
+        if self.size <= 0:
+            # Some CDNs omit Content-Length on HEAD; try a 1-byte GET with Range.
+            rr = self.s.get(self.url, headers={'Range': 'bytes=0-0'}, timeout=timeout)
+            if rr.status_code == 206:
+                cr = rr.headers.get('Content-Range', '')
+                if '/' in cr and cr.rsplit('/', 1)[-1].isdigit():
+                    self.size = int(cr.rsplit('/', 1)[-1])
+                else:
+                    self.size = int(rr.headers.get('Content-Length', '0') or 0)
+            elif rr.status_code == 200:
+                self.size = len(rr.content)
         self.pos = 0
         self.timeout = timeout
 
@@ -112,30 +142,58 @@ class _HTTPRange(io.RawIOBase):
         return True
 
     def seek(self, off, whence=0):
-        self.pos = off if whence == 0 else (self.pos + off if whence == 1 else self.size + off)
+        if whence == 0:
+            self.pos = int(off)
+        elif whence == 1:
+            self.pos += int(off)
+        elif whence == 2:
+            self.pos = self.size + int(off)
+        else:
+            raise ValueError(f'bad whence: {whence}')
+        self.pos = max(0, self.pos)
         return self.pos
 
     def tell(self):
         return self.pos
 
-    def read(self, n=-1):
-        if n < 0:
-            n = self.size - self.pos
-        if n <= 0:
+    def _fetch(self, start: int, end: int) -> bytes:
+        if end < start:
             return b''
-        end = min(self.pos + n, self.size) - 1
+        last = None
         for attempt in range(5):
             try:
-                r = self.s.get(self.url, headers={'Range': f'bytes={self.pos}-{end}'},
+                r = self.s.get(self.url, headers={'Range': f'bytes={start}-{end}'},
                                timeout=self.timeout)
-                if r.status_code not in (200, 206):
-                    raise IOError(f'GET range -> {r.status_code}')
-                self.pos += len(r.content)
-                return r.content
-            except Exception:
+                if r.status_code == 206:
+                    cr = r.headers.get('Content-Range', '')
+                    # Content-Range: bytes start-end/total
+                    if cr.startswith('bytes '):
+                        got_start = cr[6:].split('-', 1)[0]
+                        if got_start.isdigit() and int(got_start) != start:
+                            raise IOError(f'bad Content-Range {cr!r} for offset {start}')
+                    return r.content
+                if r.status_code == 200:
+                    # Server ignored Range: slice client-side (can be large, but correct).
+                    return r.content[start:end + 1]
+                if r.status_code == 416:
+                    return b''
+                raise IOError(f'GET range -> {r.status_code}')
+            except Exception as e:  # noqa: BLE001
+                last = e
                 if attempt == 4:
                     raise
                 time.sleep(min(30, 2 ** attempt))
+        raise IOError(str(last))
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self.size - self.pos
+        if n <= 0 or self.pos >= self.size:
+            return b''
+        end = min(self.pos + n, self.size) - 1
+        data = self._fetch(self.pos, end)
+        self.pos += len(data)
+        return data
 
 
 class _RangeStream(io.RawIOBase):
@@ -144,8 +202,7 @@ class _RangeStream(io.RawIOBase):
     def __init__(self, url: str, resume_from: int = 0):
         self.url = url
         self.pos = resume_from
-        self._s = requests.Session()
-        self._s.verify = False
+        self._s = _session()
         self._r = None
         self._it = None
         self._open()
@@ -158,6 +215,29 @@ class _RangeStream(io.RawIOBase):
         self._r = self._s.get(self.url, stream=True, timeout=120, headers=headers)
         self._r.raise_for_status()
         self._it = self._r.iter_content(1 << 20)
+        if self.pos > 0 and self._r.status_code == 200:
+            # Server ignored Range and returned the whole file: discard the
+            # already-consumed prefix so subsequent bytes stay aligned.
+            skip = self.pos
+            while skip > 0:
+                try:
+                    c = next(self._it)
+                except StopIteration:
+                    break
+                if len(c) <= skip:
+                    skip -= len(c)
+                else:
+                    # push back the remainder via a small chain
+                    rest = c[skip:]
+                    skip = 0
+                    orig = self._it
+
+                    def _chain(first=rest, it=orig):
+                        yield first
+                        yield from it
+                    self._it = _chain()
+        elif self.pos > 0 and self._r.status_code != 206:
+            raise IOError(f'Range request got HTTP {self._r.status_code}')
 
     def read(self, n=-1):
         if n is None or n < 0:
@@ -199,21 +279,6 @@ class _RangeStream(io.RawIOBase):
 def _range_stream(url: str, resume_from: int = 0):
     """Return a file-like HTTP Range stream (compatible with tarfile.open)."""
     return _RangeStream(url, resume_from=resume_from)
-    s = requests.Session()
-    s.verify = False
-    pos = resume_from
-    while True:
-        headers = {'Range': f'bytes={pos}-'} if pos > 0 else None
-        try:
-            r = s.get(url, stream=True, timeout=120, headers=headers)
-            r.raise_for_status()
-            for chunk in r.iter_content(1 << 20):
-                pos += len(chunk)
-                yield chunk
-            return
-        except Exception as e:  # noqa: BLE001
-            print(f'[booru-live] stream interrupted at {pos}: {type(e).__name__}; resuming', flush=True)
-            time.sleep(2)
 
 
 @dataclass
@@ -222,6 +287,7 @@ class _Index:
     sources: list[str]
     targets: dict[str, int]
     caption_cache_rgs: int = 4
+    data_source: str = 'hf'
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _entries: dict[int, tuple[str, str, str, int]] = field(default_factory=dict)
     _by_bucket: dict[str, list[int]] = field(default_factory=lambda: {'sfw': [], 'nsfw': []})
@@ -231,7 +297,8 @@ class _Index:
     _errors: list[str] = field(default_factory=list)
 
     def start(self):
-        t = threading.Thread(target=self._scan, daemon=True, name='booru-live-index')
+        t = threading.Thread(target=self._scan, kwargs={'data_source': self.data_source},
+                             daemon=True, name='booru-live-index')
         t.start()
 
     def wait_ready(self, timeout: float | None = None) -> bool:
@@ -242,19 +309,20 @@ class _Index:
         with self._lock:
             return dict(self._counts)
 
-    def url(self, kind: str, shard: int | None = None, data_source: str = 'hf') -> str:
+    def url(self, kind: str, shard: int | None = None, data_source: str | None = None) -> str:
+        ds = (data_source or self.data_source or 'hf').lower()
         kind = {'danbooru2026_parquet': 'danbooru_parquet',
                 'gelbooru2026_parquet': 'gelbooru_parquet',
                 'danbooru2026_tar': 'danbooru_tar',
                 'gelbooru2026_tar': 'gelbooru_tar'}.get(kind, kind)
         if kind == 'danbooru_parquet':
-            return (_ms_url(MS_DANBOORU, 'metadata/posts-snapshot.parquet') if data_source == 'modelscope'
+            return (_ms_url(MS_DANBOORU, 'metadata/posts-snapshot.parquet') if ds == 'modelscope'
                     else f'{MIRROR}/datasets/{DANBOORU_REPO}/resolve/main/metadata/posts-snapshot.parquet')
         if kind == 'gelbooru_parquet':
             return f'{MIRROR}/datasets/{GELBOORU_REPO}/resolve/main/metadata/posts.parquet'
         if kind == 'danbooru_tar':
             path = f'original/data-{shard:04d}.tar'
-            return (_ms_url(MS_DANBOORU, path) if data_source == 'modelscope'
+            return (_ms_url(MS_DANBOORU, path) if ds == 'modelscope'
                     else f'{MIRROR}/datasets/{DANBOORU_REPO}/resolve/main/{path}')
         if kind == 'gelbooru_tar':
             return f'{MIRROR}/datasets/{GELBOORU_REPO}/resolve/main/original/data-{shard:04d}.tar'
@@ -300,14 +368,18 @@ class _Index:
             return None
         src, _, rating, rg = ent
         key = (src, rg)
-        mapping = self._rg_cache.get(key)
+        with self._lock:
+            mapping = self._rg_cache.get(key)
+            if mapping is not None:
+                self._rg_cache.move_to_end(key)
         if mapping is None:
             mapping = self._fetch_captions(src, rg)
             if mapping is None:
                 return None
-            self._rg_cache[key] = mapping
-            while len(self._rg_cache) > self.caption_cache_rgs:
-                self._rg_cache.popitem(last=False)
+            with self._lock:
+                self._rg_cache[key] = mapping
+                while len(self._rg_cache) > self.caption_cache_rgs:
+                    self._rg_cache.popitem(last=False)
         tags = mapping.get(image_id)
         if tags is None:
             return None
@@ -330,14 +402,27 @@ class _Index:
             return None
 
 
+def build_tar_member_index(url: str) -> dict[str, tuple[int, int]]:
+    """Read only tar headers (random access over HTTP Range) -> {basename: (offset, size)}."""
+    index: dict[str, tuple[int, int]] = {}
+    f = _HTTPRange(url)
+    with tarfile.open(fileobj=f, mode='r:') as tf:
+        for m in tf:
+            if not m.isfile():
+                continue
+            base = m.name.rsplit('/', 1)[-1]
+            index[base] = (int(m.offset_data), int(m.size))
+    return index
+
+
 class BooruLiveSource(SampleSource):
     """Virtual SampleSource over booru tar shards + essence-2026 NL captions.
 
-    Mixing (strict per-sample counters, zero RNG variance):
-      - nl_ratio (default 0.35): exactly floor((k+1)*r)-floor(k*r) of samples
-        are natural-language captions from essence-2026.
-      - nl_e621_ratio (default 0.15): within NL samples, exactly this fraction
-        come from e621/furry essence entries (json['source']).
+    Mixing (deterministic, per-index, independent of call order/caching):
+      - nl_ratio (default 0.35): exactly floor((k+1)*r)-floor(k*r) of virtual
+        positions are natural-language captions from essence-2026.
+      - nl_e621_ratio (default 0.15): within NL positions, exactly this
+        fraction come from e621/furry essence entries (json['source']).
     """
 
     name = 'booru_live'
@@ -354,20 +439,19 @@ class BooruLiveSource(SampleSource):
         self.include_essence = bool(config.get('include_essence', True))
         self.nl_ratio = max(0.0, min(1.0, float(config.get('nl_ratio', 0.35))))
         self.nl_e621_ratio = max(0.0, min(1.0, float(config.get('nl_e621_ratio', 0.15))))
-        self._nl_counter = 0
-        self._e621_counter = 0
-        self._index = _Index(self.sources, buckets, caption_cache_rgs=int(config.get('caption_cache_rgs', 4)))
+        self._index = _Index(self.sources, buckets,
+                             caption_cache_rgs=int(config.get('caption_cache_rgs', 4)),
+                             data_source=self.data_source)
         self._index.start()
-        # Deterministic virtual ordering over shard/id coordinates; each position
-        # maps to (source, shard, image_id).  Real availability is checked when
-        # open_media gets called.
-        self._rng = random.Random(self.seed)
-        # Prefer the first indexed samples once the background scan reaches them.
-        self._cache: dict[int, Sample] = {}
-        self._session = requests.Session()
-        self._session.verify = False
-        self._tar_streams: dict[tuple[str, int], Any] = {}
-        self._essence_shards: dict[int, dict[str, dict]] = {}
+        self._cache: OrderedDict[int, Sample] = OrderedDict()
+        self._sample_cache_size = int(config.get('sample_cache_size', 200000))
+        self._session = _session()
+        self._tar_indexes: OrderedDict[str, dict[str, tuple[int, int]]] = OrderedDict()
+        self._tar_index_max = int(config.get('tar_index_cache', 64))
+        self._essence_meta: OrderedDict[tuple[int, str], tuple[str, bool, str]] = OrderedDict()
+        self._essence_meta_max = int(config.get('essence_meta_cache', 65536))
+        self._essence_blobs: OrderedDict[tuple[int, str], bytes] = OrderedDict()
+        self._essence_blob_max = int(config.get('essence_blob_cache', 16))
 
     def __len__(self) -> int:
         return self.max_samples
@@ -382,49 +466,61 @@ class BooruLiveSource(SampleSource):
             self._index.wait_ready(timeout=timeout)
 
     def warmup(self, max_samples: int = 256):
-        """Wait briefly for the parquet index and bound bucket-assignment cost.
+        """Wait for the metadata index only; never downloads images.
 
-        LazyLRUDataset calls this after ``start()`` to avoid blocking startup on
-        a full 11.7M-row scan while still guaranteeing real samples exist.
+        ``max_samples`` is accepted for compatibility; opening media during
+        warmup would defeat the lazy design.
         """
         self._wait_index(timeout=120.0)
-        n = min(len(self), int(max_samples))
-        for i in range(n):
-            self.get(i)
+
+    def peek(self, index: int):
+        """Cheap dimension probe: return cached Sample, else None (unknown dims)."""
+        s = self._cache.get(index)
+        if s is not None:
+            self._cache.move_to_end(index)
+        return s
+
+    def _cache_put(self, index: int, sample: Sample):
+        self._cache[index] = sample
+        self._cache.move_to_end(index)
+        while len(self._cache) > self._sample_cache_size:
+            self._cache.popitem(last=False)
+
+    @staticmethod
+    def _nl_flags(index: int, nl_ratio: float, e621_ratio: float) -> tuple[bool, bool]:
+        """Deterministic (use_nl, use_e621) for a virtual index."""
+        use_nl = math.floor((index + 1) * nl_ratio) > math.floor(index * nl_ratio)
+        if not use_nl:
+            return False, False
+        ordinal = math.floor((index + 1) * nl_ratio) - 1
+        use_e621 = (math.floor((ordinal + 1) * e621_ratio)
+                    > math.floor(ordinal * e621_ratio))
+        return True, use_e621
 
     def get(self, index: int) -> Sample:
-        """Resolve a virtual index to a concrete (source, shard, id) + caption.
-
-        Called both during bucket assignment (where width/height are unknown and
-        left 0 so _sample_size calls open_media once) and during training.
-        """
+        """Resolve a virtual index to a concrete (source, shard, id) + caption."""
         self._wait_index()
-        if len(self._cache) >= 4096:
-            self._cache.clear()
         if index in self._cache:
+            self._cache.move_to_end(index)
             return self._cache[index]
-        # Strict per-sample NL selection counter
-        use_nl = (math.floor((index + 1) * self.nl_ratio) > math.floor(index * self.nl_ratio))
+        use_nl, use_e621 = self._nl_flags(index, self.nl_ratio, self.nl_e621_ratio)
         if use_nl and self.include_essence:
-            sample = self._essence_sample(index)
+            sample = self._essence_sample(index, use_e621)
             if sample is not None:
-                self._cache[index] = sample
+                self._cache_put(index, sample)
                 return sample
-        # Deterministic pick over indexed ids (round-robin across bucket lists).
         with self._index._lock:
-            pools = [v for v in self._index._by_bucket.values() if v]
+            pools = [list(v) for v in self._index._by_bucket.values() if v]
         if not pools:
             raise RuntimeError(f'[booru-live] index has no entries; errors={self._index._errors}')
-        rng = random.Random(self.seed + index)
-        pool = rng.choice(pools)
-        iid = pool[rng.randrange(len(pool))]
+        pool = random.Random(self.seed + index).choice(pools)
+        iid = pool[random.Random(self.seed + index).randrange(len(pool))]
         ent = self._index._entries.get(iid)
         if ent is None:
             raise RuntimeError(f'[booru-live] id {iid} vanished from index')
         src, _, rating, _rg = ent
         caption = self._index.caption(iid, self.caption_prefix)
         if caption is None:
-            # Retry a few times if the row-group caption fetch failed or minor-tag filtered
             for k in range(8):
                 alt = random.Random(self.seed + index * 31 + k).choice(pools)
                 cand = alt[random.Random(self.seed + index * 17 + k).randrange(len(alt))]
@@ -438,17 +534,111 @@ class BooruLiveSource(SampleSource):
             caption = self.caption_prefix
         ref = f'booru://{src}/{iid % 1000:04d}/{iid}.webp'
         sample = Sample(ref=ref, caption=caption, width=0, height=0, frames=1,
-                         meta={'source': src, 'id': iid, 'rating': rating})
-        self._cache[index] = sample
+                        meta={'source': src, 'id': iid, 'rating': rating})
+        self._cache_put(index, sample)
         return sample
 
+    # ------------------------------------------------------------------ HTTP helpers
     def _essence_shard_url(self, shard: int) -> str:
         return f'{MIRROR}/datasets/{ESSENCE_REPO}/resolve/main/train-{shard:06d}.tar'
 
-    def _essence_triple(self, shard: int, want_stem: str | None = None):
-        """Stream one essence tar shard and yield complete (stem, img, json, txt) triples."""
-        import json as _json
+    def _tar_index(self, url: str) -> dict[str, tuple[int, int]]:
+        idx = self._tar_indexes.get(url)
+        if idx is not None:
+            self._tar_indexes.move_to_end(url)
+            return idx
+        idx = build_tar_member_index(url)
+        self._tar_indexes[url] = idx
+        while len(self._tar_indexes) > self._tar_index_max:
+            self._tar_indexes.popitem(last=False)
+        return idx
+
+    def _read_member(self, url: str, offset: int, size: int) -> bytes:
+        f = _HTTPRange(url)
+        f.seek(offset)
+        data = f.read(size)
+        if len(data) != size:
+            raise IOError(f'short read {len(data)}/{size} from {url}@{offset}')
+        return data
+
+    def _tar_lookup(self, url: str, names: list[str]) -> tuple[str, int, int] | None:
+        """Find a member by exact basename list; builds the shard index once."""
+        try:
+            idx = self._tar_index(url)
+            for n in names:
+                if n in idx:
+                    off, size = idx[n]
+                    return n, off, size
+            return None
+        except Exception as e:  # noqa: BLE001
+            print(f'[booru-live] tar index failed for {url}: {type(e).__name__}: {e}; '
+                  f'falling back to sequential scan', flush=True)
+            return None
+
+    # ------------------------------------------------------------------ essence
+    def _essence_triple(self, shard: int, want_stem: str | None = None,
+                        include_img: bool = False):
+        """Yield complete (stem, {'json','txt','img'?}) triples of an essence shard.
+
+        Uses the shard's tar member index so only the small json/txt files
+        (and the image only when explicitly requested) are downloaded.
+        Falls back to a sequential stream if the index cannot be built.
+        """
         url = self._essence_shard_url(shard)
+        try:
+            idx = self._tar_index(url)
+        except Exception as e:  # noqa: BLE001
+            print(f'[booru-live] essence shard {shard} index failed: {type(e).__name__}: {e}; '
+                  f'falling back to stream scan', flush=True)
+            idx = None
+
+        if idx is not None:
+            stems = {}
+            for base in idx:
+                if '.' not in base:
+                    continue
+                stem, ext = base.rsplit('.', 1)
+                ext = ext.lower()
+                if ext in ('png', 'jpg', 'jpeg', 'webp', 'json', 'txt'):
+                    stems.setdefault(stem, {})[ext] = base
+            selected = [want_stem] if want_stem else sorted(stems.keys())
+            for stem in selected:
+                files = stems.get(stem)
+                if not files or not any(e in files for e in ('png', 'jpg', 'jpeg', 'webp')):
+                    continue
+                d: dict[str, Any] = {}
+                for ext in ('json', 'txt'):
+                    base = files.get(ext)
+                    if base is None:
+                        continue
+                    off, size = idx[base]
+                    try:
+                        raw = self._read_member(url, off, size)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if ext == 'json':
+                        try:
+                            d['json'] = _json.loads(raw.decode('utf-8', 'ignore'))
+                        except Exception:  # noqa: BLE001
+                            pass
+                    else:
+                        d['txt'] = raw.decode('utf-8', 'ignore')
+                if not d.get('json') and not d.get('txt'):
+                    continue
+                if include_img:
+                    for ext in ('png', 'jpg', 'jpeg', 'webp'):
+                        base = files.get(ext)
+                        if base is not None:
+                            off, size = idx[base]
+                            try:
+                                d['img'] = self._read_member(url, off, size)
+                                break
+                            except Exception:  # noqa: BLE001
+                                pass
+                yield stem, d
+            return
+
+        # Fallback: sequential stream scan (downloads bodies until match).
         pending: dict[str, dict] = {}
         with tarfile.open(fileobj=_range_stream(url), mode='r|') as tf:
             for m in tf:
@@ -464,7 +654,8 @@ class BooruLiveSource(SampleSource):
                     continue
                 raw = f.read()
                 if ext in ('png', 'jpg', 'jpeg', 'webp'):
-                    pending.setdefault(stem, {})['img'] = raw
+                    if include_img:
+                        pending.setdefault(stem, {})['img'] = raw
                 elif ext == 'json':
                     try:
                         pending.setdefault(stem, {})['json'] = _json.loads(raw.decode('utf-8', 'ignore'))
@@ -473,18 +664,16 @@ class BooruLiveSource(SampleSource):
                 elif ext == 'txt':
                     pending.setdefault(stem, {})['txt'] = raw.decode('utf-8', 'ignore')
                 d = pending.get(stem)
-                if d and d.get('img') is not None and (d.get('json') or d.get('txt')):
+                if d and (d.get('json') or d.get('txt')):
                     pending.pop(stem)
                     yield stem, d
 
-    def _essence_sample(self, index: int) -> Sample | None:
-        """Pick an essence triple, enforcing nl_e621_ratio within NL samples."""
-        use_e621 = (math.floor((self._nl_counter + 1) * self.nl_e621_ratio)
-                    > math.floor(self._nl_counter * self.nl_e621_ratio))
-        self._nl_counter += 1
-        # Deterministic shard among the 48 essence shards
-        for attempt in range(48):
-            shard = (index * 7 + attempt) % 48
+    def _essence_sample(self, index: int, use_e621: bool | None = None) -> Sample | None:
+        """Pick an essence entry for virtual *index*, enforcing nl_e621_ratio."""
+        if use_e621 is None:
+            _, use_e621 = self._nl_flags(index, self.nl_ratio, self.nl_e621_ratio)
+        for attempt in range(ESSENCE_SHARDS):
+            shard = (index * 7 + attempt) % ESSENCE_SHARDS
             try:
                 for stem, d in self._essence_triple(shard):
                     j = d.get('json') or {}
@@ -501,8 +690,11 @@ class BooruLiveSource(SampleSource):
                     else:
                         caption = 'safe, ' + caption
                     ref = f'booru://essence/{shard:06d}/{stem}.png'
-                    self._essence_shards[shard] = self._essence_shards.get(shard, {})
-                    self._essence_shards[shard][stem] = d['img']
+                    if d.get('img') is not None:
+                        # Only fake/mocked triples provide this; keep bounded.
+                        self._essence_blobs[(shard, stem)] = d['img']
+                        while len(self._essence_blobs) > self._essence_blob_max:
+                            self._essence_blobs.popitem(last=False)
                     return Sample(ref=ref, caption=self.caption_prefix + caption,
                                   width=0, height=0, frames=1,
                                   meta={'source': 'essence', 'shard': shard, 'stem': stem,
@@ -511,8 +703,18 @@ class BooruLiveSource(SampleSource):
                 print(f'[booru-live] essence shard {shard} failed: {type(e).__name__}: {str(e)[:80]}', flush=True)
         return None
 
+    # ------------------------------------------------------------------ media
+    def _decode(self, raw: bytes) -> Image.Image:
+        img = Image.open(io.BytesIO(raw))
+        img.load()
+        if max(img.size) > self.max_side:
+            scale = self.max_side / max(img.size)
+            img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))),
+                             Image.Resampling.LANCZOS)
+        return img.convert('RGB')
+
     def open_media(self, ref: str):
-        """Stream the tar shard containing `ref` over HTTP Range and extract the image."""
+        """Fetch one image referenced by ``ref`` (tar index + Range read)."""
         if not ref.startswith('booru://'):
             raise ValueError(f'bad booru ref: {ref}')
         parts = ref[len('booru://'):].split('/')
@@ -521,21 +723,32 @@ class BooruLiveSource(SampleSource):
         src, shard_s, name = parts[0], int(parts[1]), parts[2]
         if src == 'essence':
             stem = name.rsplit('.', 1)[0]
-            raw = self._essence_shards.get(shard_s, {}).pop(stem, None)
+            raw = self._essence_blobs.pop((shard_s, stem), None)
             if raw is None:
-                for _, d in self._essence_triple(shard_s, want_stem=stem):
+                url = self._essence_shard_url(shard_s)
+                for _, d in self._essence_triple(shard_s, want_stem=stem, include_img=True):
                     raw = d.get('img')
                     break
             if raw is None:
                 raise FileNotFoundError(f'{ref} not found in essence shard {shard_s}')
-            img = Image.open(io.BytesIO(raw))
-            img.load()
-            if max(img.size) > self.max_side:
-                scale = self.max_side / max(img.size)
-                img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
-            return img.convert('RGB')
+            return self._decode(raw)
+
         iid = int(name.rsplit('.', 1)[0])
         url = self._index.url(f'{src}_tar', shard=shard_s, data_source=self.data_source)
+        candidates = [name, f'{iid}.webp', f'{iid}.jpg', f'{iid}.jpeg', f'{iid}.png']
+        try:
+            idx = self._tar_index(url)
+        except Exception as e:  # noqa: BLE001
+            print(f'[booru-live] tar index failed for {url}: {type(e).__name__}: {e}; '
+                  f'falling back to sequential scan', flush=True)
+            idx = None
+        if idx is not None:
+            for cand in candidates:
+                hit = idx.get(cand)
+                if hit is not None:
+                    off, size = hit
+                    return self._decode(self._read_member(url, off, size))
+            raise FileNotFoundError(f'{ref} not found in {url}')
         with tarfile.open(fileobj=_range_stream(url), mode='r|') as tf:
             for m in tf:
                 if not m.isfile():
@@ -546,12 +759,7 @@ class BooruLiveSource(SampleSource):
                 f = tf.extractfile(m)
                 if f is None:
                     break
-                img = Image.open(io.BytesIO(f.read()))
-                img.load()
-                if max(img.size) > self.max_side:
-                    scale = self.max_side / max(img.size)
-                    img = img.resize((int(img.width * scale), int(img.height * scale)), Image.Resampling.LANCZOS)
-                return img.convert('RGB')
+                return self._decode(f.read())
         raise FileNotFoundError(f'{ref} not found in {url}')
 
 

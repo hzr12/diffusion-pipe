@@ -26,6 +26,47 @@ for x in imageio.config.video_extensions:
 AUTOCAST_DTYPE = None
 
 
+SENSITIVE_KEY_HINTS = ('token', 'api_key', 'apikey', 'password', 'secret')
+
+
+def _is_sensitive_key(key):
+    k = str(key).lower()
+    return any(h in k for h in SENSITIVE_KEY_HINTS)
+
+
+def copy_config_redacted(src, dst):
+    """Copy a TOML config to *dst* with secret values (tokens/api keys) blanked.
+
+    The copied config ends up inside run/save directories that are uploaded to
+    ModelScope (latest.json pointers, checkpoint dirs), so credentials must not
+    be persisted there. Falls back to a plain copy for non-TOML/broken input.
+    """
+    import shutil
+    try:
+        import toml
+        with open(src, 'r', encoding='utf-8') as f:
+            data = toml.load(f)
+
+        def _redact(obj):
+            if isinstance(obj, dict):
+                for key in list(obj.keys()):
+                    val = obj[key]
+                    if _is_sensitive_key(key) and isinstance(val, str) and val:
+                        obj[key] = ''
+                    elif isinstance(val, (dict, list)):
+                        _redact(val)
+            elif isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, (dict, list)):
+                        _redact(item)
+
+        _redact(data)
+        with open(dst, 'w', encoding='utf-8') as f:
+            toml.dump(data, f)
+    except Exception:
+        shutil.copy(src, dst)
+
+
 def get_rank():
     return dist.get_rank()
 

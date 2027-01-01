@@ -574,7 +574,7 @@ if __name__ == '__main__':
 
     os.makedirs(run_dir, exist_ok=True)
     if not resume_from_checkpoint and is_main_process():
-        shutil.copy(args.config, run_dir)
+        common.copy_config_redacted(args.config, run_dir)
         shutil.copy(config['dataset'], run_dir)
         for eval_dataset in config['eval_datasets']:
             shutil.copy(eval_dataset['config'], run_dir)

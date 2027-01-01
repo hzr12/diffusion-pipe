@@ -5,38 +5,40 @@ text embedding up front, ``LazyLRUDataset``:
 
   1. Builds a lightweight in-memory index of samples from a ``SampleSource``
      (default: local ``image + .txt`` directory, or a streaming plugin).
-  2. Assigns samples to AR / size buckets using upstream's bucket geometry.
-  3. Registers two ``LazyCache`` instances (latents, text embeddings) backed by
-     a bounded on-disk LRU.
-  4. Uses ``DatasetManager``'s own ``_handle_task`` queue protocol to run VAE /
-     text-encoder inference **on demand** when a bucket item is requested, so
-     GPU model execution stays in the main process and works with DeepSpeed /
-     pipeline parallelism.
+  2. Assigns samples to AR / size buckets using upstream's bucket geometry
+     (sources that do not expose cheap dimensions are spread deterministically
+     across the configured buckets; media is resized/cropped to the bucket).
+  3. Registers ``LazyCache`` instances (latents, text embeddings) backed by a
+     bounded on-disk LRU whose budget is shared across latents + embeddings.
+  4. Encodes VAE / text-encoder inputs **on demand in the current process**
+     through ``DatasetManager._handle_task`` when an item is requested.
 
-Hook into upstream with ``--lazy_cache`` (see ``train.py``) or by calling
-``LazyLRUDataset.from_config(dataset_config, model)`` directly.
+Because the lazy dataloader runs with ``num_dataloader_workers=0``, item
+requests happen in the training process itself; tasks are therefore executed
+synchronously (no background queue / no cross-process Pipe wait).  Each
+pipeline-parallel stage that pulls data computes only the samples it needs.
+
+Hook into upstream with ``--lazy_cache`` (see ``train.py``).
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
-import random
 import sys
-from collections import defaultdict
 from inspect import signature
 from pathlib import Path
 
 import numpy as np
 import torch
+from PIL import Image, ImageOps
 
 sys.path.insert(0, os.path.join(os.path.abspath(os.path.dirname(__file__)), '../submodules/ComfyUI'))
 
 from utils.dataset import (
     Dataset,
-    SizeBucketDataset,
-    ConcatenatedBatchedDataset,
     shuffle_with_seed,
     seed_from_hash,
     dedup_and_sort,
@@ -44,6 +46,19 @@ from utils.dataset import (
 from utils.common import round_to_nearest_multiple
 from .cache import LazyCache
 from .source import Sample, SampleSource, get_source
+
+
+class _LocalPipe:
+    """In-process stand-in for a one-way Pipe used by DatasetManager tasks."""
+
+    def __init__(self):
+        self.value = None
+
+    def send(self, value):
+        self.value = value
+
+    def recv(self):
+        return self.value
 
 
 def _sample_size(source: SampleSource, sample: Sample, round_to_multiple: int):
@@ -60,71 +75,112 @@ def _sample_size(source: SampleSource, sample: Sample, round_to_multiple: int):
     return w, h, frames
 
 
+def _to_rgb_with_white_bg(pil_img: Image.Image) -> Image.Image:
+    """Same RGBA handling as models.base.convert_crop_and_resize."""
+    if pil_img.mode not in ['RGB', 'RGBA'] and 'transparency' in pil_img.info:
+        pil_img = pil_img.convert('RGBA')
+    if pil_img.mode == 'RGBA':
+        canvas = Image.new('RGBA', pil_img.size, (255, 255, 255, 255))
+        canvas.alpha_composite(pil_img)
+        pil_img = canvas.convert('RGB')
+    else:
+        pil_img = pil_img.convert('RGB')
+    return pil_img
+
+
 class _LazySampleAccess:
-    """Adapter exposing a SampleSource to upstream PreprocessMediaFile."""
+    """Adapter converting a ``SampleSource`` media item into upstream VAE input.
 
-    def __init__(self, source: SampleSource):
+    Mirrors upstream ``PreprocessMediaFile`` for images:
+      * RGBA composited on white, converted to RGB;
+      * center-crop to cover the target bucket size (``ImageOps.fit``);
+      * values in ``[0, 1]`` (model VAE callbacks expect [0,1] and scale internally);
+      * shape ``(3, H, W)``, or ``(3, 1, H, W)`` for video-capable pipelines
+        (a single image is one frame), matching what upstream stacks into a batch.
+
+    Masks / control files / audio are not supported by lazy sources.
+    """
+
+    def __init__(self, source: SampleSource, support_video: bool = False,
+                 round_height: int = 16, round_width: int = 16):
         self.source = source
+        self.support_video = support_video
+        self.round_height = max(1, int(round_height))
+        self.round_width = max(1, int(round_width))
 
-    def __call__(self, spec, mask_filepath, size_bucket=None):
-        # spec = (None, sample.ref) -- open_media returns a PIL image.
-        pil_img = self.source.open_media(spec[1])
-        if pil_img.mode != 'RGB':
-            pil_img = pil_img.convert('RGB')
-        width, height = pil_img.size
+    def __call__(self, spec, mask_filepath=None, size_bucket=None):
+        if spec[0] is not None:
+            raise NotImplementedError('lazy_cache: tar-based image specs are not supported')
+        if mask_filepath:
+            raise NotImplementedError('lazy_cache: mask files are not supported')
+        media = self.source.open_media(spec[1])
+        if not isinstance(media, Image.Image):
+            if isinstance(media, (bytes, bytearray)):
+                media = Image.open(__import__('io').BytesIO(media))
+            else:
+                media = Image.fromarray(np.asarray(media))
+        pil_img = _to_rgb_with_white_bg(media)
         if size_bucket is not None:
             if len(size_bucket) == 4:
-                _, bucket_w, bucket_h, _ = size_bucket
+                _, bucket_w, bucket_h, bucket_frames = size_bucket
             else:
-                bucket_w, bucket_h, _ = size_bucket
+                bucket_w, bucket_h, bucket_frames = size_bucket
+            if int(bucket_frames) > 1:
+                raise NotImplementedError('lazy_cache: video samples are not supported yet')
         else:
-            bucket_w, bucket_h = width, height
+            bucket_w, bucket_h = pil_img.size
         resize_wh = (
-            round_to_nearest_multiple(bucket_w, 32),
-            round_to_nearest_multiple(bucket_h, 32),
+            max(self.round_width, round_to_nearest_multiple(bucket_w, self.round_width)),
+            max(self.round_height, round_to_nearest_multiple(bucket_h, self.round_height)),
         )
-        if pil_img.size != resize_wh:
-            pil_img = pil_img.resize(resize_wh, Image.Resampling.LANCZOS)
+        cropped = ImageOps.fit(pil_img, resize_wh)
         import torchvision.transforms.functional as TF
-
-        tensor = (TF.to_tensor(pil_img) * 2 - 1).unsqueeze(0)  # (1, 3, h, w), [-1, 1]
+        tensor = TF.to_tensor(cropped)  # (3, h, w) in [0, 1]
+        if self.support_video:
+            tensor = tensor.unsqueeze(1)  # (3, 1, h, w)
         return [(tensor, None, None)]
 
 
-from PIL import Image  # noqa: E402  (used in _LazySampleAccess)
-
-
 class LazySizeBucketDataset:
-    """One size bucket backed by a LazyCache instead of a precomputed cache."""
+    """One size bucket backed by ``LazyCache`` instead of a precomputed cache."""
 
-    def __init__(self, samples: list[Sample], size_bucket, source: SampleSource,
-                 directory_config: dict, cache_base: Path, manager_queue,
-                 num_text_encoders: int, vae_supports_audio: bool = False):
-        self.samples = samples
+    def __init__(self, sample_ids: list[int], eager_samples: dict[int, Sample],
+                 size_bucket, source: SampleSource, directory_config: dict, manager,
+                 num_text_encoders: int, vae_supports_audio: bool = False,
+                 access: _LazySampleAccess | None = None,
+                 latent_cache: LazyCache | None = None,
+                 text_embedding_caches: list[LazyCache] | None = None):
+        self.sample_ids = [int(i) for i in sample_ids]
+        self.eager_samples = eager_samples
         self.size_bucket = size_bucket
         self.source = source
         self.directory_config = directory_config
-        self.cache_base = cache_base
-        self.queue = manager_queue
+        self.manager = manager
         self.num_text_encoders = num_text_encoders
         self.vae_supports_audio = vae_supports_audio
+        self.access = access or _LazySampleAccess(source)
         self.num_repeats = int(directory_config.get('num_repeats', 1))
+        if self.num_repeats <= 0:
+            raise ValueError(f'num_repeats must be > 0, was {self.num_repeats}')
         self.shuffle_skip = max(int(directory_config.get('cache_shuffle_num', 0)), 1)
         self.path = Path(directory_config['path'])
         self.captions_dict = None
         self.uncond_text_embeddings = []
         self.text_embedding_datasets = []
+        self.latent_cache = latent_cache
+        self.text_embedding_caches = list(text_embedding_caches or [])
         self.build_iteration_order()
 
+    def _get_sample(self, sample_id: int) -> Sample:
+        if sample_id in self.eager_samples:
+            return self.eager_samples[sample_id]
+        return self.source.get(sample_id)
+
     def build_iteration_order(self):
-        captions = [s.caption for s in self.samples]
-        order = list(range(len(self.samples)))
+        order = list(range(len(self.sample_ids)))
         shuffle_with_seed(order, seed_from_hash(self.size_bucket))
-        # iteration_order entries mimic upstream: (image_spec, latents_idx, caption, caption_number)
-        # image_spec is (None, sample.ref); latents_idx == sample index in self.samples.
-        self.iteration_order = [
-            ((None, self.samples[i].ref), i, captions[i], 0) for i in order
-        ]
+        # entries: (global sample id, caption_number)
+        self.iteration_order = [(self.sample_ids[p], 0) for p in order]
 
     def cache_latents(self, *args, **kwargs):
         pass  # lazy: nothing to precompute
@@ -138,54 +194,43 @@ class LazySizeBucketDataset:
     def __len__(self):
         return int(len(self.iteration_order) * self.num_repeats)
 
+    def _service(self, task):
+        """Run one VAE/TE task synchronously in the current process."""
+        pipe = _LocalPipe()
+        task = tuple(task) + (pipe,)
+        self.manager._handle_task(task)
+        return pipe.value
+
     def __getitem__(self, idx):
-        def _pipe():
-            try:
-                import multiprocess.connection as mp_conn
-                return mp_conn.Pipe(duplex=False)
-            except ImportError:
-                from multiprocessing import Pipe as mp_pipe
-                return mp_pipe(duplex=False)
-
         idx = idx % len(self.iteration_order)
-        entry = self.iteration_order[idx]
-        sample_idx = entry[1]
-        caption = entry[2]
-        spec = (None, self.source.get(sample_idx).ref)
-        is_video = False
+        sample_id, caption_number = self.iteration_order[idx]
+        sample = self._get_sample(sample_id)
+        caption = sample.caption or ''
+        spec = (None, sample.ref)
 
-        # 1) VAE latent: reuse DatasetManager's GPU task loop via a Pipe.
+        # 1) VAE latent: compute on demand in the training process.
         def _compute_latent(_idx):
-            parent_conn, child_conn = _pipe()
-            tensor, _, _ = _LazySampleAccess(self.source)(spec, None, self.size_bucket)[0]
-            task = [0, tensor.unsqueeze(0), None, child_conn]
-            if self.vae_supports_audio:
-                task.insert(3, [])
-            self.queue.put(tuple(task))
-            return parent_conn.recv()
+            tensor = self.access(spec, None, self.size_bucket)[0][0]
+            audio_list = [None] if self.vae_supports_audio else None
+            return self._service([0, tensor.unsqueeze(0).contiguous(), None, audio_list])
 
-        # Cache stores the CPU tensors exactly as returned by the GPU worker.
-        result = self.latent_cache.get_or_compute(sample_idx, compute_fn=_compute_latent)
+        result = self.latent_cache.get_or_compute(sample_id, compute_fn=_compute_latent)
         ret = {k: (v[0] if torch.is_tensor(v) and v.shape[0] == 1 else v) for k, v in result.items()}
         ret.setdefault('mask', None)
 
-        # 2) Text embeddings (one per text encoder), also lazily computed.
+        # 2) Text embeddings (one per text encoder), also computed lazily.
         for te_idx in range(self.num_text_encoders):
             emb = self.text_embedding_caches[te_idx].get_or_compute(
-                sample_idx,
-                compute_fn=lambda _idx, tie=te_idx, cap=caption: self._compute_text_embedding(tie, cap, is_video),
+                sample_id,
+                compute_fn=lambda _idx, tie=te_idx, cap=caption: self._compute_text_embedding(tie, cap),
             )
             ret.update(emb)
 
         ret['caption'] = caption
         return ret
 
-    def _compute_text_embedding(self, te_idx: int, caption: str, is_video: bool):
-        from multiprocessing import Pipe as mp_pipe
-
-        parent_conn, child_conn = mp_pipe(duplex=False)
-        self.queue.put((te_idx + 1, [caption], [is_video], None, child_conn))
-        result = parent_conn.recv()
+    def _compute_text_embedding(self, te_idx: int, caption: str):
+        result = self._service([te_idx + 1, [caption], [False], None])
         return {k: (v[0] if torch.is_tensor(v) and v.shape[0] == 1 else v) for k, v in result.items()}
 
 
@@ -193,32 +238,34 @@ class LazyLRUDataset(Dataset):
     """Drop-in ``Dataset`` replacement with bounded lazy LRU caching.
 
     ``dataset.toml`` extra keys (inside ``[lazy_cache]``):
-        max_size_gb          total on-disk LRU budget (default 5.0)
-        max_items            optional item cap
+        max_size_gb          TOTAL on-disk LRU budget for latents + all text
+                             embeddings (default 5.0; <= 0 needs ``max_items``)
+        max_items            optional total item cap across all cache kinds
         cache_dir            LRU directory (default ``<directory.path>/lazy_cache``)
-        eviction_batch       how many items to evict at once (default 16)
+        eviction_batch       how many items to evict per SQLite batch (default 16)
+        warmup_samples       passed to source.warmup() if present
+        name                 optional cache namespace tag (default derived from
+                             the source + directory config, so train and eval
+                             datasets never share keys)
 
     ``[source]`` selects a ``SampleSource``; omit it to use the local directory
-    layout.  The ``LazyLRUDataset`` must be paired with ``DatasetManager.cache``
-    running in lazy mode (enabled by ``--lazy_cache``), which keeps the VAE /
-    text encoders loaded and services on-demand tasks from the main process.
+    layout.
     """
 
     is_lazy = True
 
     def __init__(self, dataset_config, model, skip_dataset_validation=False):
-        # Bypass Dataset.__init__ (which expects upstream DirectoryDataset).
-        import torch.nn as nn  # noqa: F401
         super(Dataset, self).__init__()
         self.dataset_config = dataset_config
-        # Normalize directory config so shared helpers (e.g. caption shuffling)
-        # see the same defaults as upstream DirectoryDataset._set_defaults().
+        # Same defaults as upstream DirectoryDataset._set_defaults().
         for directory_config in dataset_config['directory']:
-            directory_config.setdefault('shuffle_metadata', False)
+            directory_config.setdefault('shuffle_metadata', True)
             directory_config.setdefault('shuffle_tags', False)
             directory_config.setdefault('caption_prefix', '')
             directory_config.setdefault('cache_shuffle_delimiter', ', ')
             directory_config.setdefault('num_repeats', 1)
+            directory_config.setdefault('enable_ar_bucket',
+                                        dataset_config.get('enable_ar_bucket', False))
         self.model = model
         self.model_name = model.name
         self.post_init_called = False
@@ -229,7 +276,8 @@ class LazyLRUDataset(Dataset):
         self.max_size_gb = float(self.lazy_config.get('max_size_gb', 5.0))
         self.max_items = self.lazy_config.get('max_items', None)
         self.eviction_batch = int(self.lazy_config.get('eviction_batch', 16))
-        self.source = get_source(dataset_config.get('source', {'plugin': 'local', 'path': dataset_config['directory'][0]['path']}))
+        source_config = dataset_config.get('source', {'plugin': 'local', 'path': dataset_config['directory'][0]['path']})
+        self.source = get_source(source_config)
         self.lazy_queue = None
         self.text_encoders = model.get_text_encoders()
         self.num_text_encoders = len(self.text_encoders)
@@ -237,39 +285,102 @@ class LazyLRUDataset(Dataset):
         self.vae_supports_audio = 'audio' in signature(self.call_vae_fn).parameters
         self.call_text_encoder_fns = [model.get_call_text_encoder_fn(te) for te in self.text_encoders]
         self.te_fn_requires_control_file = [len(signature(fn).parameters) == 3 for fn in self.call_text_encoder_fns]
-        self.submodels = [model.get_vae()] + list(self.text_encoders)
+
+        # Input preprocessing: mirror the model's own PreprocessMediaFile settings
+        # (video-capable pipelines expect a frame dimension; RGBA/center-crop too).
+        pp = None
+        get_pp = getattr(model, 'get_preprocess_media_file_fn', None)
+        if callable(get_pp):
+            try:
+                pp = get_pp()
+            except Exception:  # noqa: BLE001 - model without usable preprocessor -> image defaults
+                pp = None
+        default_round = int(getattr(model, 'pixels_round_to_multiple', 16) or 16)
+        self.access = _LazySampleAccess(
+            self.source,
+            support_video=bool(getattr(pp, 'support_video', False)),
+            round_height=int(getattr(pp, 'round_height', default_round) or default_round),
+            round_width=int(getattr(pp, 'round_width', default_round) or default_round),
+        )
+
+        # Cache namespaces: one namespace per dataset identity + model so
+        # train/eval (or differently-configured) datasets sharing cache_dir
+        # never collide.  Includes the model name because latent layouts differ.
+        tag = self.lazy_config.get('name')
+        if not tag:
+            ident = json.dumps({'model': self.model_name,
+                                'source': source_config,
+                                'directory': dataset_config.get('directory', [])},
+                               sort_keys=True, default=str)
+            tag = hashlib.md5(ident.encode('utf-8')).hexdigest()[:10]
+        self.cache_namespace = str(tag)
         self.latent_cache = LazyCache(
-            self.cache_dir / 'latents',
+            self.cache_dir,
             max_size_gb=self.max_size_gb,
             max_items=self.max_items,
-            namespace='latents',
+            namespace=f'{self.cache_namespace}:latents',
             eviction_batch=self.eviction_batch,
         )
         self.text_embedding_caches = [
             LazyCache(
-                self.cache_dir / 'te',
+                self.cache_dir,
                 max_size_gb=self.max_size_gb,
                 max_items=self.max_items,
-                namespace=f'te_{i + 1}',
+                namespace=f'{self.cache_namespace}:te_{i + 1}',
                 eviction_batch=self.eviction_batch,
             )
             for i in range(self.num_text_encoders)
         ]
         self.directory_datasets = []  # compat with upstream hooks
+        self.size_bucket_datasets = []
+        self._bound = False
 
-    def bind_queue(self, manager_queue):
-        """Called by DatasetManager.cache(lazy=True) to attach the GPU task queue."""
-        self.lazy_queue = manager_queue
+    def bind_queue(self, manager_queue=None):
+        """Called by ``DatasetManager.cache(lazy=True)``.
+
+        Lazy mode executes tasks synchronously through ``self.manager`` so the
+        ``manager_queue`` argument is accepted only for compatibility and is
+        intentionally unused.  Idempotent.
+        """
+        self.lazy_queue = None
+        if self._bound:
+            return
+        if getattr(self, 'manager', None) is None:
+            raise RuntimeError('LazyLRUDataset requires .manager (DatasetManager) before bind_queue')
         warmup = getattr(self.source, 'warmup', None)
         if warmup is not None:
             warmup(int(self.dataset_config.get('lazy_cache', {}).get('warmup_samples', 128)))
         self._bucket_samples(self.manager)
+        self._bound = True
+
+    @staticmethod
+    def _bucket_geometry(w: int, h: int, frames: int, ars, resolutions,
+                         round_to_multiple: int, argmin: int | None = None):
+        log_ars = np.log(ars)
+        res_areas = np.array([r * r for r in resolutions], dtype=np.float64)
+        if w and h and w > 0 and h > 0:
+            ar_idx = int(np.argmin(np.abs(log_ars - math.log(w / h))))
+            area_idx = int(np.argmin(np.abs(res_areas - w * h)))
+        else:
+            # Dimensions unknown: pick (AR, resolution) deterministically from
+            # the configured grid by index (media is cropped to the bucket).
+            slot = int(argmin or 0)
+            ar_idx = slot % len(ars)
+            area_idx = (slot // len(ars)) % len(resolutions)
+        size = int(resolutions[area_idx])
+        ar = float(ars[ar_idx])
+        area = size * size * ar
+        w = math.sqrt(area)
+        h = area / max(w, 1.0)
+        bucket_w = max(round_to_multiple, int(round_to_nearest_multiple(w, round_to_multiple)))
+        bucket_h = max(round_to_multiple, int(round_to_nearest_multiple(h, round_to_multiple)))
+        return (round(ar, 3), bucket_w, bucket_h, int(frames) if frames else 1)
 
     def _bucket_samples(self, manager):
         dir_cfg = self.dataset_config['directory'][0]
         ds_cfg = self.dataset_config
         enable_ar_bucket = dir_cfg.get('enable_ar_bucket', ds_cfg.get('enable_ar_bucket', False))
-        round_to_multiple = self.model.pixels_round_to_multiple
+        round_to_multiple = int(self.model.pixels_round_to_multiple or 16)
         resolutions = dedup_and_sort(dir_cfg.get('resolutions', ds_cfg.get('resolutions', [512])))
         if enable_ar_bucket:
             min_ar = dir_cfg.get('min_ar', ds_cfg.get('min_ar', 0.5))
@@ -278,39 +389,49 @@ class LazyLRUDataset(Dataset):
             ars = dedup_and_sort(np.geomspace(min_ar, max_ar, num=num_ar))
         else:
             ars = np.array([1.0])
-        log_ars = np.log(ars)
-        res_areas = np.array([r * r for r in resolutions])
-        by_bucket = defaultdict(list)
-        for i in range(len(self.source)):
-            sample = self.source.get(i)
-            w, h, frames = _sample_size(self.source, sample, round_to_multiple)
-            log_ar = math.log(w / h)
-            ar_idx = int(np.argmin(np.abs(log_ars - log_ar)))
-            area_idx = int(np.argmin(np.abs(res_areas - w * h)))
-            size = int(resolutions[area_idx])
-            ar = float(ars[ar_idx])
-            # upstream size_bucket = (ar, width, height, frames) for AR bucketing
-            bucket_w = int(round_to_nearest_multiple(math.sqrt(area := size * size * ar), round_to_multiple))
-            bucket_h = int(round_to_nearest_multiple(round(area / bucket_w), round_to_multiple))
-            size_bucket = (round(ar, 3), bucket_w, bucket_h, frames)
-            by_bucket[size_bucket].append(sample)
+
+        # by_bucket: bucket -> (ids, eager sample dict)
+        by_bucket: dict[tuple, tuple[list[int], dict[int, Sample]]] = {}
+        peek = getattr(self.source, 'peek', None)
+        n = len(self.source)
+        for i in range(n):
+            sample = None
+            if callable(peek):
+                try:
+                    sample = peek(i)
+                except Exception:  # noqa: BLE001 - unknown dims -> deterministic slot
+                    sample = None
+            w = h = 0
+            frames = 1
+            if sample is not None:
+                if sample.width and sample.height:
+                    w, h, frames = int(sample.width), int(sample.height), int(sample.frames or 1)
+                elif not callable(peek):
+                    w, h, frames = _sample_size(self.source, sample, round_to_multiple)
+            if frames > 1:
+                raise NotImplementedError('lazy_cache: video sources are not supported yet')
+            bucket = self._bucket_geometry(w, h, frames, ars, resolutions, round_to_multiple,
+                                           argmin=(i if not (w and h) else None))
+            ids, eager = by_bucket.setdefault(bucket, ([], {}))
+            ids.append(i)
+            if sample is not None:
+                eager[i] = sample
 
         self.size_bucket_datasets = []
-        for bucket, samples in by_bucket.items():
+        for bucket in sorted(by_bucket.keys(), key=str):
+            ids, eager = by_bucket[bucket]
             sbd = LazySizeBucketDataset(
-                samples, bucket, self.source, dir_cfg, self.cache_dir / 'buckets',
-                self.lazy_queue, self.num_text_encoders, self.vae_supports_audio,
+                ids, eager, bucket, self.source, dir_cfg, manager,
+                self.num_text_encoders, self.vae_supports_audio, access=self.access,
+                latent_cache=self.latent_cache,
+                text_embedding_caches=self.text_embedding_caches,
             )
-            sbd.latent_cache = self.latent_cache
-            sbd.text_embedding_caches = self.text_embedding_caches
             self.size_bucket_datasets.append(sbd)
         if not self.size_bucket_datasets:
             raise RuntimeError('Lazy source produced no samples')
 
     def post_init(self, data_parallel_rank, data_parallel_world_size, per_device_batch_size: dict,
                   gradient_accumulation_steps, per_device_batch_size_image: dict):
-        # Call the bucket-assembly portion of upstream Dataset.post_init by
-        # temporarily providing directory_datasets with get_size_bucket_datasets().
         class _Holder:
             def get_size_bucket_datasets(_):
                 return self.size_bucket_datasets
@@ -319,40 +440,6 @@ class LazyLRUDataset(Dataset):
         Dataset.post_init(self, data_parallel_rank, data_parallel_world_size,
                            per_device_batch_size, gradient_accumulation_steps,
                            per_device_batch_size_image)
-        if subsample_ratio := self.dataset_config.get('subsample_ratio', None):
-            new_len = int(len(self) * subsample_ratio)
-            self.iteration_order = self.iteration_order[:new_len]
-
-    @torch.no_grad()
-    def handle_lazy_task(self, task):
-        """Connected to DatasetManager._handle_task in lazy mode."""
-        id = task[0]
-        submodel = self.submodels[id]
-        if isinstance(submodel, torch.nn.Module):
-            if next(submodel.parameters()).device.type != 'cuda':
-                for i, m in enumerate(self.submodels):
-                    if i != id:
-                        m.to('cpu')
-                submodel.to('cuda')
-        else:
-            submodel.load_model_if_needed()
-        if id == 0:
-            tensor, control_tensor, audio_list, pipe = task[1:]
-            kwargs = {'audio': audio_list} if self.vae_supports_audio else {}
-            results = self.call_vae_fn(tensor, control_tensor, **kwargs) if control_tensor is not None else self.call_vae_fn(tensor, **kwargs)
-        else:
-            caption, is_video, control_file, pipe = task[1:]
-            args = [caption, is_video]
-            if self.te_fn_requires_control_file[id - 1]:
-                args.append(control_file)
-            results = self.call_text_encoder_fns[id - 1](*args)
-        cpu_results = {}
-        for k, v in results.items():
-            if isinstance(v, (list, tuple)):
-                cpu_results[k] = [x.to('cpu') if torch.is_tensor(x) else x for x in v]
-            else:
-                cpu_results[k] = v.to('cpu')
-        pipe.send(cpu_results)
 
     def cache_metadata(self, *args, **kwargs):
         pass

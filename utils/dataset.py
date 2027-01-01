@@ -1155,6 +1155,10 @@ class DatasetManager:
         self.trust_cache = trust_cache
         self.caching_batch_size = caching_batch_size
         self.keep_models_loaded = keep_models_loaded
+        # Lazy (Form B) mode keeps every VAE / text-encoder submodel resident on
+        # the GPU: moving them between CPU and GPU for every sample would be
+        # prohibitively slow when a sample alternates latent and embedding work.
+        self.keep_submodels_loaded = False
         self.datasets = []
 
     def register(self, dataset):
@@ -1166,19 +1170,13 @@ class DatasetManager:
     # In patches.py we register reductions so Tensors sent over Queues and Pipes are efficient just like in torch.multiprocessing.
     def cache(self, unload_models=True, lazy=False):
         if lazy:
-            # Form B: skip pre-caching.  Hand a shared GPU task queue to each
-            # lazy dataset and keep VAE / text encoders loaded in the main process
-            # so on-demand encoding works during training.
-            if is_main_process():
-                manager = mp.Manager()
-                queue = [manager.Queue()]
-            else:
-                queue = [None]
-            torch.distributed.broadcast_object_list(queue, src=0, group=dist.get_world_group())
-            queue = queue[0]
+            # Form B: skip pre-caching. Lazy datasets serve on-demand VAE / text
+            # encoder tasks synchronously in the training process (dataloader
+            # workers are forced to 0), so no queue / broadcast is needed here.
+            self.keep_submodels_loaded = True
             for ds in self.datasets:
                 if getattr(ds, 'is_lazy', False):
-                    ds.bind_queue(queue)
+                    ds.bind_queue(None)
             return
         if is_main_process():
             manager = mp.Manager()
@@ -1247,9 +1245,10 @@ class DatasetManager:
         submodel = self.submodels[id]
         if isinstance(submodel, nn.Module):
             if next(self.submodels[id].parameters()).device.type != 'cuda':
-                for i, submodel in enumerate(self.submodels):
-                    if i != id:
-                        submodel.to('cpu')
+                if not self.keep_submodels_loaded:
+                    for i, submodel in enumerate(self.submodels):
+                        if i != id:
+                            submodel.to('cpu')
                 self.submodels[id].to('cuda')
         else:
             # ComfyUI model in a wrapper class that delays loading until the model is needed.

@@ -6,7 +6,7 @@
 [lazy_cache]
 enabled = true
 max_size_gb = 5.0
-# max_items = 10000        # optional hard cap on cached entries (latents + each TE share this)
+# max_items = 10000        # optional cap on TOTAL entries (latents + all text embeddings share it)
 # cache_dir = '/data/dp_lru'  # optional override
 eviction_batch = 16
 

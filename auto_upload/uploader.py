@@ -69,10 +69,12 @@ def _fingerprint(path: Path) -> str:
         return h.hexdigest()
     if not path.is_dir():
         return ''
-    for p in sorted(path.iterdir(), key=lambda x: x.name):
+    # DeepSpeed checkpoint dirs have nested files; walk recursively so any
+    # changed file (including sub-directories) changes the fingerprint.
+    for p in sorted(path.rglob('*'), key=lambda x: str(x.relative_to(path))):
         if p.is_file():
             st = p.stat()
-            h.update(f'{p.name}:{st.st_size}:{st.st_mtime_ns}\n'.encode())
+            h.update(f'{p.relative_to(path).as_posix()}:{st.st_size}:{st.st_mtime_ns}\n'.encode())
     return h.hexdigest()
 
 
@@ -111,10 +113,13 @@ class UploadConfig:
             repo = args.upload_repo
         if not repo:
             raise ValueError('auto_upload requires repo_id (or MODELSCOPE_REPO / --upload_repo)')
+        interval = float(tbl.get('upload_interval_minutes', 20.0))
+        if args is not None and getattr(args, 'upload_interval', None) is not None:
+            interval = float(args.upload_interval)
         return cls(
             repo_id=repo,
             token=token,
-            upload_interval_minutes=float(tbl.get('upload_interval_minutes', 20.0)),
+            upload_interval_minutes=interval,
             max_workers=int(tbl.get('max_workers', 4)),
             private=bool(tbl.get('private', True)),
             repo_type=str(tbl.get('repo_type', 'model')),
@@ -162,9 +167,19 @@ class ModelScopeUploader:
                     visibility=ModelVisibility.PRIVATE if self.cfg.private else ModelVisibility.PUBLIC,
                 )
             elif self.cfg.repo_type == 'dataset':
-                api.create_dataset(self.cfg.repo_id, private=self.cfg.private)
-        except Exception:
-            pass
+                try:
+                    api.create_dataset(self.cfg.repo_id, private=self.cfg.private)
+                except TypeError:
+                    # Newer modelscope: create_dataset(dataset_name, namespace, visibility=...)
+                    visibility = 1 if self.cfg.private else 5
+                    if '/' in self.cfg.repo_id:
+                        owner, name = self.cfg.repo_id.split('/', 1)
+                        api.create_dataset(name, owner, visibility=visibility)
+                    else:
+                        api.create_dataset(self.cfg.repo_id, visibility=visibility)
+        except Exception as e:  # noqa: BLE001 - repo may already exist; upload reports real errors
+            print(f'[auto-upload] create repo {self.cfg.repo_id} ({self.cfg.repo_type}) '
+                  f'skipped: {type(e).__name__}: {e}', flush=True)
         self._login_done = True
 
     def upload(self, task: UploadTask) -> None:
@@ -182,19 +197,29 @@ class ModelScopeUploader:
         api = HubApi()
         if self.cfg.token:
             api.login(self.cfg.token)
+        # Keep kwargs minimal: newer modelscope_hub upload_file does NOT accept
+        # max_workers/endpoint (unlike upload_folder); passing them raised
+        # TypeError and made latest.json uploads fail every time.
         kwargs: dict[str, Any] = {
             'repo_id': self.cfg.repo_id,
             'path_in_repo': task.path_in_repo,
             'repo_type': self.cfg.repo_type,
             'commit_message': f'auto-upload {task.kind} step={task.step}',
-            'max_workers': self.cfg.max_workers,
         }
-        if self.cfg.endpoint:
-            kwargs['endpoint'] = self.cfg.endpoint
         if local.is_dir():
-            api.upload_folder(folder_path=str(local), **kwargs)
+            # Newer upload_folder accepts max_workers but not endpoint; keep the
+            # call to the documented kwargs only.
+            folder_kwargs = dict(kwargs, max_workers=self.cfg.max_workers)
+            api.upload_folder(folder_path=str(local), **folder_kwargs)
         else:
-            api.upload_file(path_or_fileobj=str(local), **kwargs)
+            try:
+                api.upload_file(path_or_fileobj=str(local), **kwargs)
+            except TypeError as e:
+                # Very old SDK signature compatibility.
+                if self.cfg.endpoint or 'unexpected keyword' not in str(e):
+                    raise
+                api.upload_file(path_or_fileobj=str(local), **{
+                    k: v for k, v in kwargs.items() if k != 'repo_type'})
 
 
 def shlex_split(command: str) -> list[str]:
@@ -314,22 +339,40 @@ class UploadManager:
         finally:
             tmp.unlink(missing_ok=True)
 
+    def _wait_queue_drained(self, deadline: float) -> bool:
+        """Wait until all queued uploads finish or the monotonic deadline passes."""
+        while self._queue.unfinished_tasks > 0:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+        return True
+
     def shutdown(self, timeout: float = 300.0) -> None:
-        """Final drain called at process exit / SIGINT / SIGTERM."""
+        """Final drain called at process exit / SIGINT / SIGTERM.
+
+        Waits at most *timeout* seconds total for queued uploads; a stuck
+        network call can no longer hang process exit indefinitely.
+        """
         if self._stop.is_set():
             return
+        deadline = time.monotonic() + max(0.0, float(timeout))
         # Enqueue newest artifact one last time in case it was written between
         # the last save hook and shutdown.
         try:
             task = self.on_latest()
             if task is not None:
                 self.enqueue(task)
-            self._queue.join()
+            if not self._wait_queue_drained(deadline):
+                print(f'[auto-upload] shutdown drain timed out after {timeout:.0f}s; '
+                      f'some uploads are still in flight', flush=True)
         except Exception as e:  # noqa: BLE001
             print(f'[auto-upload] shutdown enqueue failed: {e}', flush=True)
         self._stop.set()
-        self._queue.put(None)
-        self._thread.join(timeout=timeout)
+        try:
+            self._queue.put_nowait(None)
+        except Exception:  # noqa: BLE001
+            pass
+        self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
 
 def build_upload_manager(config: dict[str, Any], args: Any,

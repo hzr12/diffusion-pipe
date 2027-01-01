@@ -9,6 +9,7 @@ from deepspeed import comm as dist
 from deepspeed.utils.logging import logger
 
 from utils.common import is_main_process
+from utils import common
 
 
 def convert_state_dict_dtype(state_dict, dtype):
@@ -81,7 +82,7 @@ class Saver:
             for path in tmp_dir.glob('*.bin'):
                 state_dict.update(torch.load(path, weights_only=True, map_location='cpu'))
             self.model.save_adapter(save_dir, state_dict)
-            shutil.copy(self.args.config, save_dir)
+            common.copy_config_redacted(self.args.config, save_dir)
             shutil.rmtree(tmp_dir)
         self._notify_upload(save_dir, 'model')
 
@@ -105,7 +106,7 @@ class Saver:
             for path in tmp_dir.glob('*.bin'):
                 state_dict.update(torch.load(path, map_location='cpu', weights_only=True))
             self.model.save_model(save_dir, state_dict)
-            shutil.copy(self.args.config, save_dir)
+            common.copy_config_redacted(self.args.config, save_dir)
             shutil.rmtree(tmp_dir)
         self._notify_upload(save_dir, 'model')
 
@@ -137,13 +138,12 @@ class Saver:
         if mgr is None or not is_main_process():
             return
         try:
-            from auto_upload.uploader import UploadTask, _sha256_file
+            from auto_upload.uploader import UploadTask, _fingerprint
             rel = f'{self.save_root.name}/{Path(local_dir).name}'
-            sha_file = Path(local_dir) / 'model.safetensors'
-            sha = _sha256_file(sha_file) if sha_file.exists() else ''
-            if not sha:
-                from auto_upload.uploader import _fingerprint
-                sha = _fingerprint(local_dir)
+            # Use the same content fingerprint as _latest_artifact() /
+            # _latest_checkpoint() so save-hook and periodic/exit sweeps
+            # deduplicate the same artifact instead of uploading it twice.
+            sha = _fingerprint(local_dir)
             import time as _time
             mgr.enqueue(UploadTask(
                 local_path=Path(local_dir), path_in_repo=rel, kind=kind,
