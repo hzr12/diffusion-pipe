@@ -1,0 +1,4 @@
+# Keep shell scripts and Python sources LF so they run on Linux even when
+# checked out / committed from Windows (CRLF in .sh breaks `set -o pipefail`).
+*.sh text eol=lf
+*.py text eol=lf
