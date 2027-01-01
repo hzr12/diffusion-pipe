@@ -103,19 +103,25 @@ mkdir -p "$MODEL_DIR" "$OUTPUT_DIR" "$CACHE_DIR" "$ROOT_DIR/configs" "$ROOT_DIR/
 # ------------------------------------------------------------------------------
 log "Python: $(python -V 2>&1)"
 
-# diffusion-pipe 依赖 submodules/ComfyUI (comfy_api, comfy.* 等)。
-# 云机 git clone 如果没带 --recurse-submodules 会在这里失败，自动补齐。
-if [[ ! -d "$ROOT_DIR/submodules/ComfyUI/comfy_api" ]]; then
-  log "初始化 submodules/ComfyUI（首次需要联网，自动尝试多个 GitHub 镜像）..."
-  if [[ -f "$ROOT_DIR/scripts/init_submodules.sh" ]]; then
-    bash "$ROOT_DIR/scripts/init_submodules.sh" submodules/ComfyUI \
-      || die "无法拉取 submodules/ComfyUI；可设置 GITHUB_MIRRORS 后重试 scripts/init_submodules.sh"
-  else
-    git submodule sync -- submodules/ComfyUI >/dev/null 2>&1 || true
-    git submodule update --init --depth 1 submodules/ComfyUI \
-      || die "无法拉取 submodules/ComfyUI；请手动执行: git submodule update --init --depth 1 submodules/ComfyUI"
-  fi
+# diffusion-pipe 需要全部 submodules：utils/patches.py 在 import 时就会
+# `import hyvideo`（submodules/HunyuanVideo），ComfyUI 也是 import 时必须的；
+# 其余模型子模块用于各自模型（lazy import）。云机 git clone 如果没带
+# --recurse-submodules 会在这里缺目录，所以统一初始化/校验全部子模块，
+# 自动尝试多个 GitHub 镜像。
+if [[ -f "$ROOT_DIR/scripts/init_submodules.sh" ]]; then
+  log "初始化/校验全部 submodules（多 GitHub 镜像自动切换）..."
+  bash "$ROOT_DIR/scripts/init_submodules.sh" \
+    || die "无法拉取全部 submodules；可设置 GITHUB_MIRRORS 后重试 scripts/init_submodules.sh"
+else
+  log "初始化/校验全部 submodules（git 默认源）..."
+  git submodule update --init --depth 1 \
+    || die "无法拉取全部 submodules；请手动执行: git submodule update --init --depth 1"
 fi
+# 逐个确认所有 gitlink 子模块都已检出（非空），避免训练到一半才发现缺模块。
+while read -r _mode _sha subpath; do
+  [[ -e "$ROOT_DIR/$subpath/.git" ]] \
+    || die "submodule 未初始化: $subpath（请运行 bash scripts/init_submodules.sh）"
+done < <(git ls-files --stage | awk '$1 == "160000" {print $1, $2, $4}')
 [[ -d "$ROOT_DIR/submodules/ComfyUI/comfy_api" ]] \
   || die "submodules/ComfyUI/comfy_api 不存在，请检查 submodule 是否完整"
 

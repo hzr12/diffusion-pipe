@@ -48,6 +48,21 @@ GELBOORU_REPO = 'nyanko-devs/gelbooru2026'
 MS_DANBOORU = 'mirror013/danbooru2026'
 ESSENCE_REPO = 'RicemanT/booru-essence-2026-tars'
 ESSENCE_SHARDS = 48
+# Same 41,598 essence images as the tar shards above, but stored as individual
+# files so a single image is one plain HTTP GET (no tar scanning at all).
+ESSENCE_IMAGES_REPO = 'Clybius/booru-essence-images'
+# Metadata (md5, image_path, caption, rating, source, shard) for the 41,598
+# essence-2026 samples; two small parquet files, no tar needed.
+ESSENCE_META_REPO = 'RicemanT/booru-essence-2026'
+# Danbooru tar member offset index (id, tar, offset, size) maintained by the
+# community; lets us read a single image with one HTTP Range request instead
+# of scanning a 3.6 GB tar header by header.
+DANBOORU_INDEX_REPOS = (
+    ('petersunde/danbooru2026-index', 'tar-index.parquet',
+     {'id': 'id', 'shard': 'shard', 'offset': 'offset_bytes', 'size': 'length_bytes'}),
+    ('carterprince/danbooru2026-tar-index', 'index.parquet',
+     {'id': 'id', 'shard': 'tar', 'offset': 'offset', 'size': 'size'}),
+)
 
 _SFW = {'g', 'general', 's', 'sensitive'}
 _NSFW = {'q', 'questionable', 'e', 'explicit'}
@@ -116,7 +131,25 @@ class _HTTPRange(io.RawIOBase):
 
     def __init__(self, url: str, timeout: float = 120.0):
         self.s = _session()
-        r = self.s.head(url, allow_redirects=True, timeout=60)
+        # Metadata files live behind flaky mirrors/CDNs: retry transient
+        # failures (502/503/429/connection errors) instead of dying on the
+        # first attempt.
+        last = None
+        r = None
+        for attempt in range(5):
+            try:
+                r = self.s.head(url, allow_redirects=True, timeout=60)
+            except Exception as e:  # noqa: BLE001
+                last = e
+                r = None
+                time.sleep(min(8, 2 ** attempt))
+                continue
+            if r.status_code < 400 or r.status_code not in (408, 425, 429, 500, 502, 503, 504):
+                break
+            last = IOError(f'HEAD {url} -> {r.status_code}')
+            time.sleep(min(8, 2 ** attempt))
+        if r is None:
+            raise IOError(f'HEAD {url} failed: {last}')
         if r.status_code >= 400:
             raise IOError(f'HEAD {url} -> {r.status_code}')
         self.url = r.url
@@ -295,6 +328,7 @@ class _Index:
     _rg_cache: OrderedDict = field(default_factory=OrderedDict)
     _ready: threading.Event = field(default_factory=threading.Event)
     _errors: list[str] = field(default_factory=list)
+    _readers: dict = field(default_factory=dict)
 
     def start(self):
         t = threading.Thread(target=self._scan, kwargs={'data_source': self.data_source},
@@ -310,11 +344,13 @@ class _Index:
             return dict(self._counts)
 
     def url(self, kind: str, shard: int | None = None, data_source: str | None = None) -> str:
-        ds = (data_source or self.data_source or 'hf').lower()
+        if kind in ('danbooru2026', 'gelbooru2026'):
+            kind = f'{kind}_parquet'
         kind = {'danbooru2026_parquet': 'danbooru_parquet',
                 'gelbooru2026_parquet': 'gelbooru_parquet',
                 'danbooru2026_tar': 'danbooru_tar',
                 'gelbooru2026_tar': 'gelbooru_tar'}.get(kind, kind)
+        ds = (data_source or self.data_source or 'hf').lower()
         if kind == 'danbooru_parquet':
             return (_ms_url(MS_DANBOORU, 'metadata/posts-snapshot.parquet') if ds == 'modelscope'
                     else f'{MIRROR}/datasets/{DANBOORU_REPO}/resolve/main/metadata/posts-snapshot.parquet')
@@ -328,21 +364,36 @@ class _Index:
             return f'{MIRROR}/datasets/{GELBOORU_REPO}/resolve/main/original/data-{shard:04d}.tar'
         raise ValueError(kind)
 
+    @staticmethod
+    def _read_ids_ratings(pf, rg: int, src: str):
+        """Read (ids, ratings) for one row group of either booru layout.
+
+        danbooru2026 : top-level columns  id, rating (string), tag_string (string)
+        gelbooru2026 : top-level columns  image_id, extra (struct with rating
+                       and tags); there is NO top-level 'rating' column, so
+                       selecting ['image_id', 'rating'] silently returns only
+                       one column and used to raise 'index out of bounds'.
+        """
+        if src == 'danbooru2026':
+            tbl = pf.read_row_group(rg, columns=['id', 'rating'])
+            return tbl.column('id').to_pylist(), tbl.column('rating').to_pylist()
+        # Only read the nested rating field (keeps the HTTP payload tiny).
+        tbl = pf.read_row_group(rg, columns=['image_id', 'extra.rating'])
+        ids = tbl.column('image_id').to_pylist()
+        extras = tbl.column('extra').to_pylist()
+        ratings = [(e or {}).get('rating') if isinstance(e, dict) else None for e in extras]
+        return ids, ratings
+
     def _scan(self, data_source: str = 'hf'):
         try:
             import pyarrow.parquet as pq
             for src in self.sources:
                 url = self.url(f'{src}_parquet', data_source=data_source)
-                idcol = 'id' if src == 'danbooru2026' else 'image_id'
                 pf = pq.ParquetFile(_HTTPRange(url))
                 for rg in range(pf.metadata.num_row_groups):
                     if all(self._counts[b] >= self.targets.get(b, 10**18) for b in ('sfw', 'nsfw')):
                         break
-                    tbl = pf.read_row_group(rg, columns=[idcol, 'rating'])
-                    ids = tbl.column(0).to_pylist()
-                    ratings = tbl.column(1).to_pylist()
-                    if src == 'gelbooru2026':
-                        ratings = [r.get('rating') if isinstance(r, dict) else None for r in ratings]
+                    ids, ratings = self._read_ids_ratings(pf, rg, src)
                     with self._lock:
                         for iid, r in zip(ids, ratings):
                             b = _rating_bucket(r)
@@ -388,18 +439,317 @@ class _Index:
             return None
         return caption_prefix + tags_to_caption(tag_list, rating)
 
+    def _caption_reader(self, src: str):
+        """Return a persistent pyarrow ParquetFile for *src* (open once).
+
+        Before, every row-group caption fetch re-ran HEAD + footer read on a
+        multi-GB parquet, costing ~1s extra per new row group.
+        """
+        with self._lock:
+            pf = self._readers.get(src)
+        if pf is not None:
+            return pf
+        import pyarrow.parquet as pq
+        pf = pq.ParquetFile(_HTTPRange(self.url(f'{src}_parquet')))
+        with self._lock:
+            self._readers[src] = pf
+        return pf
+
     def _fetch_captions(self, src: str, rg: int) -> dict | None:
         try:
-            import pyarrow.parquet as pq
-            url = self.url(f'{src}_parquet')
-            idcol = 'id' if src == 'danbooru2026' else 'image_id'
-            tagcol = 'tag_string' if src == 'danbooru2026' else 'extra.tags'
-            pf = pq.ParquetFile(_HTTPRange(url))
-            tbl = pf.read_row_group(rg, columns=[idcol, tagcol])
-            return {int(i): t for i, t in zip(tbl.column(0).to_pylist(), tbl.column(1).to_pylist())}
+            if src == 'danbooru2026':
+                pf = self._caption_reader(src)
+                tbl = pf.read_row_group(rg, columns=['id', 'tag_string'])
+                return {int(i): t for i, t in zip(tbl.column('id').to_pylist(),
+                                                  tbl.column('tag_string').to_pylist())}
+            # gelbooru2026: id column is image_id; tags live in the nested
+            # 'extra' struct field 'tags' (a list of strings) — there is no
+            # top-level 'extra.tags' column.
+            if src != 'gelbooru2026':
+                raise ValueError(f'unknown booru source: {src}')
+            pf = self._caption_reader(src)
+            tbl = pf.read_row_group(rg, columns=['image_id', 'extra.tags'])
+            out = {}
+            for i, e in zip(tbl.column('image_id').to_pylist(), tbl.column('extra').to_pylist()):
+                out[int(i)] = (e or {}).get('tags') if isinstance(e, dict) else None
+            return out
         except Exception as e:  # noqa: BLE001
             self._errors.append(f'caption rg{rg}: {type(e).__name__}: {e}')
             return None
+
+
+class _DanbooruTarIndex:
+    """Lookup (tar, offset, size) for a danbooru post id from a public index.
+
+    Index files are sorted by id with per-row-group min/max stats, so one id
+    lookup reads a single row group via HTTP Range (a few hundred KB) after
+    the small footer has been fetched.  Several community index layouts are
+    supported.
+    """
+
+    def __init__(self, repos=DANBOORU_INDEX_REPOS):
+        self.repos = list(repos)
+        self._pf = None
+        self._cols = None
+        self._cache: OrderedDict[int, tuple[int, int, int] | None] = OrderedDict()
+        self._cache_max = 65536
+        # Whole-row-group column arrays kept in memory (each RG ~450k rows):
+        # random sample ids hit the same RG many times, so a lookup after the
+        # first one is a pure numpy search with no network I/O.
+        self._rg_cache: OrderedDict[int, tuple] = OrderedDict()
+        self._rg_cache_max = 8
+        # Concatenated whole-index arrays once fully preloaded (sorted by id):
+        # (~30s once, ~200 MB) then every id lookup is a pure numpy search.
+        self._all = None
+        self._all_ready = threading.Event()
+        self._lock = threading.Lock()
+        self._error = None
+
+    def warm(self):
+        self.warm_full()
+
+    def warm_full(self):
+        """Preload the complete offset index into numpy arrays (background)."""
+        try:
+            t0 = time.time()
+            pf, cols = self._open()
+            import numpy as np
+            md = pf.metadata
+            id_parts, shard_parts, off_parts, size_parts = [], [], [], []
+            for rg in range(md.num_row_groups):
+                ids, shard, off, size = self._load_rg_arrays(pf, rg, cols)
+                id_parts.append(ids)
+                shard_parts.append(shard)
+                off_parts.append(off)
+                size_parts.append(size)
+                if rg and rg % 4 == 0:
+                    print(f'[booru-live] danbooru offset index: {rg}/{md.num_row_groups} '
+                          f'({time.time() - t0:.0f}s)', flush=True)
+            ids = np.concatenate(id_parts)
+            shard = np.concatenate(shard_parts).astype(np.uint16, copy=False)
+            off = np.concatenate(off_parts)
+            size = np.concatenate(size_parts).astype(np.uint32, copy=False)
+            if not bool(np.all(ids[1:] > ids[:-1])):
+                order = np.argsort(ids, kind='stable')
+                ids, shard, off, size = ids[order], shard[order], off[order], size[order]
+            self._all = (ids, shard, off, size)
+            self._all_ready.set()
+            print(f'[booru-live] danbooru offset index ready: {len(ids)} ids, '
+                  f'{time.time() - t0:.1f}s', flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f'[booru-live] danbooru offset index warm failed: {type(e).__name__}: {e}', flush=True)
+
+    def _load_rg_arrays(self, pf, idx: int, cols: dict):
+        import numpy as np
+        tbl = pf.read_row_group(idx, columns=list(cols.values()))
+        ids = np.asarray(tbl.column(cols['id']).to_pylist(), dtype=np.uint32)
+        shard = np.asarray(tbl.column(cols['shard']).to_pylist(), dtype=np.int32)
+        off = np.asarray(tbl.column(cols['offset']).to_pylist(), dtype=np.int64)
+        size = np.asarray(tbl.column(cols['size']).to_pylist(), dtype=np.int64)
+        return ids, shard, off, size
+
+    def wait_full(self, timeout: float = 120.0) -> bool:
+        return self._all_ready.wait(timeout)
+
+    def _open(self):
+        if self._pf is not None:
+            return self._pf, self._cols
+        if self._error is not None:
+            # Retry after a cooldown so a transient mirror hiccup does not
+            # permanently disable the fast lookup path.
+            if getattr(self, '_error_at', 0) and time.monotonic() - self._error_at < 60:
+                raise self._error
+            self._error = None
+        last = None
+        for repo, fname, cols in self.repos:
+            url = f'{MIRROR}/datasets/{repo}/resolve/main/{fname}'
+            try:
+                import pyarrow.parquet as pq
+                pf = pq.ParquetFile(_HTTPRange(url))
+                names = set(pf.schema_arrow.names)
+                if not all(c in names for c in cols.values()):
+                    raise IOError(f'{repo}/{fname}: unexpected columns {sorted(names)}')
+                self._pf, self._cols = pf, cols
+                self._meta = pf.metadata
+                return pf, cols
+            except Exception as e:  # noqa: BLE001
+                last = e
+                print(f'[booru-live] danbooru offset index unavailable from {repo}: '
+                      f'{type(e).__name__}: {e}; trying next', flush=True)
+        self._error = last or IOError('no danbooru offset index configured')
+        self._error_at = time.monotonic()
+        raise self._error
+
+    def _load_rg(self, pf, idx: int, cols: dict):
+        cached = self._rg_cache.get(idx)
+        if cached is not None:
+            self._rg_cache.move_to_end(idx)
+            return cached
+        entry = self._load_rg_arrays(pf, idx, cols)
+        self._rg_cache[idx] = entry
+        while len(self._rg_cache) > self._rg_cache_max:
+            self._rg_cache.popitem(last=False)
+        return entry
+
+    def lookup(self, image_id: int) -> tuple[int, int, int] | None:
+        with self._lock:
+            key = int(image_id)
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return self._cache[key]
+            if self._all is not None:
+                import numpy as np
+                ids, shard, off, size = self._all
+                pos = int(np.searchsorted(ids, key))
+                if pos < len(ids) and int(ids[pos]) == key:
+                    hit = (int(shard[pos]), int(off[pos]), int(size[pos]))
+                else:
+                    hit = None
+                self._remember(key, hit)
+                return hit
+            pf, cols = self._open()
+            md = pf.metadata
+            idcol = cols['id']
+            # locate the row group whose [min,max] range contains the id
+            col_idx = int(pf.schema_arrow.names.index(idcol))
+            idx = self._find_rg(md, col_idx, key)
+            if idx is None:
+                self._remember(key, None)
+                return None
+            try:
+                import numpy as np
+                ids, shard, off, size = self._load_rg(pf, idx, cols)
+                pos = int(np.searchsorted(ids, key))
+                if pos < len(ids) and int(ids[pos]) == key:
+                    hit = (int(shard[pos]), int(off[pos]), int(size[pos]))
+                else:
+                    hit = None
+            except Exception as e:  # noqa: BLE001
+                print(f'[booru-live] offset index row group {idx} read failed: {e}', flush=True)
+                self._remember(key, None)
+                return None
+            self._remember(key, hit)
+            return hit
+
+    def _remember(self, key, value):
+        self._cache[key] = value
+        while len(self._cache) > self._cache_max:
+            self._cache.popitem(last=False)
+
+    @staticmethod
+    def _find_rg(md, col_idx, key):
+        try:
+            lo, hi = 0, md.num_row_groups - 1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                st = md.row_group(mid).column(col_idx).statistics
+                if st is None or st.min is None or st.max is None:
+                    return None
+                if key < st.min:
+                    hi = mid - 1
+                elif key > st.max:
+                    lo = mid + 1
+                else:
+                    return mid
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+
+class _GelbooruTarOffsets:
+    """Derive gelbooru tar member offsets from metadata (no tar scanning).
+
+    Official gelbooru2026 tars (original/data-NNNN.tar) contain one directory
+    entry ``NNNN/`` (a single 512-byte header) followed by ``NNNN/<id>.webp``
+    members sorted by ascending id, each padded to 512-byte blocks.  The
+    metadata parquet has (image_id, file_size) for every member, so the byte
+    offset of any id can be computed with a plan: offset depends only on the
+    sizes of the ids before it in the same shard.  We read the two small
+    columns (about 30 MB compressed for 3.78M rows) once and keep compact
+    numpy arrays per shard.  Verified against real tar headers/bytes.
+    """
+
+    def __init__(self, parquet_url_fn):
+        self._url_fn = parquet_url_fn
+        self._per: dict[int, tuple] | None = None
+        self._error = None
+        self._error_at = 0.0
+        self._lock = threading.Lock()
+        self._ready = threading.Event()
+
+    def start(self):
+        t = threading.Thread(target=self._load, daemon=True, name='booru-gelbooru-offsets')
+        t.start()
+
+    def wait(self, timeout=None):
+        return self._ready.wait(timeout)
+
+    def _load(self):
+        try:
+            import numpy as np
+            import pyarrow.parquet as pq
+            t0 = time.time()
+            pf = pq.ParquetFile(_HTTPRange(self._url_fn()))
+            md = pf.metadata
+            ids_parts = []
+            sizes_parts = []
+            for rg in range(md.num_row_groups):
+                t = pf.read_row_group(rg, columns=['image_id', 'file_size'])
+                ids_parts.append(np.asarray(t.column(0).to_pylist(), dtype=np.int64))
+                sizes_parts.append(np.asarray(t.column(1).to_pylist(), dtype=np.int64))
+                if rg and rg % 20 == 0:
+                    print(f'[booru-live] gelbooru offset map: row group {rg}/{md.num_row_groups} '
+                          f'({time.time() - t0:.0f}s)', flush=True)
+            ids = np.concatenate(ids_parts)
+            sizes = np.concatenate(sizes_parts)
+            per = {}
+            for b in range(1000):
+                mask = (ids % 1000) == b
+                if not mask.any():
+                    continue
+                sid = ids[mask]
+                ssz = sizes[mask]
+                order = np.argsort(sid, kind='stable')
+                sid = sid[order]
+                ssz = ssz[order]
+                pad = ((ssz + 511) // 512) * 512
+                # header positions: first member header starts after the dir header (512)
+                head_pos = 512 + np.concatenate((np.zeros(1, dtype=np.int64),
+                                                 np.cumsum(512 + pad[:-1], dtype=np.int64)))
+                off = head_pos + 512
+                per[b] = (sid, off, ssz)
+            self._per = per
+            print(f'[booru-live] gelbooru offset map ready: {len(ids)} ids, '
+                  f'{time.time() - t0:.1f}s', flush=True)
+        except Exception as e:  # noqa: BLE001
+            self._error = e
+            self._error_at = time.monotonic()
+            print(f'[booru-live] gelbooru offset map failed: {type(e).__name__}: {e}', flush=True)
+        finally:
+            self._ready.set()
+
+    def lookup(self, image_id: int):
+        """Return (shard, data_offset, size) or None if the id is unknown."""
+        if self._per is None:
+            if self._error is None or time.monotonic() - self._error_at >= 60:
+                if self._error is not None:
+                    self._error = None
+                    self._ready.clear()
+                    self._load()
+                self._ready.wait(180)
+        per = self._per
+        if per is None:
+            raise IOError(f'gelbooru offset map unavailable: {self._error}')
+        import numpy as np
+        b = image_id % 1000
+        ent = per.get(b)
+        if ent is None:
+            return None
+        sid, off, ssz = ent
+        i = int(np.searchsorted(sid, image_id))
+        if i >= len(sid) or int(sid[i]) != image_id:
+            return None
+        return b, int(off[i]), int(ssz[i])
 
 
 def build_tar_member_index(url: str) -> dict[str, tuple[int, int]]:
@@ -452,6 +802,42 @@ class BooruLiveSource(SampleSource):
         self._essence_meta_max = int(config.get('essence_meta_cache', 65536))
         self._essence_blobs: OrderedDict[tuple[int, str], bytes] = OrderedDict()
         self._essence_blob_max = int(config.get('essence_blob_cache', 16))
+        # Fast direct-read paths (no tar scanning):
+        self._danbooru_tar_index = _DanbooruTarIndex()
+        # Scanning a remote tar header-by-header takes minutes per shard, so
+        # the legacy fallback is opt-in only (debugging/old mirrors).
+        self._allow_tar_scan = bool(config.get('allow_tar_scan', False))
+        self._essence_meta_rows = None   # list[dict] loaded lazily in thread
+        self._essence_meta_lock = threading.Lock()
+        self._essence_by_key: dict = {}
+        self._essence_sorted_keys = []
+        self._essence_idx_ready = threading.Event()
+        self._essence_idx_err = None
+        self._gelbooru_offsets = _GelbooruTarOffsets(
+            lambda: self._index.url('gelbooru2026_parquet', data_source=self.data_source))
+        self._background_started = False
+        self._dan_index_ready = threading.Event()
+
+    def _start_background(self):
+        """Start index warm-up threads once (also called by warmup()/first get()).
+
+        Kept out of __init__ so constructing the source (e.g. in offline unit
+        tests or when probing configs) performs no network I/O by itself.
+        """
+        if self._background_started:
+            return
+        self._background_started = True
+        if 'gelbooru2026' in self.sources:
+            self._gelbooru_offsets.start()
+        if 'danbooru2026' in self.sources:
+            def _warm():
+                try:
+                    self._danbooru_tar_index.warm()
+                finally:
+                    self._dan_index_ready.set()
+            threading.Thread(target=_warm, daemon=True, name='booru-dan-index-warm').start()
+        else:
+            self._dan_index_ready.set()
 
     def __len__(self) -> int:
         return self.max_samples
@@ -471,7 +857,21 @@ class BooruLiveSource(SampleSource):
         ``max_samples`` is accepted for compatibility; opening media during
         warmup would defeat the lazy design.
         """
+        self._start_background()
         self._wait_index(timeout=120.0)
+        # Wait for the full danbooru offset map so every sample can skip the
+        # slow tar-scanning fallback (one-time ~35s; runs in background while
+        # the parquet index is being scanned).
+        if 'danbooru2026' in self.sources:
+            self._dan_index_ready.wait(timeout=120.0)
+        if 'gelbooru2026' in self.sources:
+            # Deriving gelbooru offsets needs the whole metadata (image_id,
+            # file_size) once (~1-2 min, background); wait so the first sample
+            # can use direct Range reads instead of waiting mid-step.
+            if not self._gelbooru_offsets.wait(timeout=1.0):
+                print('[booru-live] waiting for gelbooru offset map (one-time, ~1-2 min)...',
+                      flush=True)
+                self._gelbooru_offsets.wait(timeout=300.0)
 
     def peek(self, index: int):
         """Cheap dimension probe: return cached Sample, else None (unknown dims)."""
@@ -497,8 +897,27 @@ class BooruLiveSource(SampleSource):
                     > math.floor(ordinal * e621_ratio))
         return True, use_e621
 
+    def _is_indexed(self, src: str, iid: int):
+        """Whether *iid* has a fast image lookup: True/False/None(unknown)."""
+        if src == 'danbooru2026':
+            if self._danbooru_tar_index._all is None:
+                return None  # full index still loading: don't block sampling on it
+            try:
+                return self._danbooru_tar_index.lookup(iid) is not None
+            except Exception:  # noqa: BLE001
+                return None
+        if src == 'gelbooru2026':
+            try:
+                if not self._gelbooru_offsets._ready.is_set():
+                    return None  # map still loading: don't block sampling on it
+                return self._gelbooru_offsets.lookup(iid) is not None
+            except Exception:  # noqa: BLE001
+                return None
+        return None
+
     def get(self, index: int) -> Sample:
         """Resolve a virtual index to a concrete (source, shard, id) + caption."""
+        self._start_background()
         self._wait_index()
         if index in self._cache:
             self._cache.move_to_end(index)
@@ -510,28 +929,34 @@ class BooruLiveSource(SampleSource):
                 self._cache_put(index, sample)
                 return sample
         with self._index._lock:
-            pools = [list(v) for v in self._index._by_bucket.values() if v]
+            # Keep references: copying millions of ids for every sample would
+            # be extremely slow (and allocate hundreds of MB per __getitem__).
+            pools = [v for v in self._index._by_bucket.values() if v]
         if not pools:
             raise RuntimeError(f'[booru-live] index has no entries; errors={self._index._errors}')
-        pool = random.Random(self.seed + index).choice(pools)
-        iid = pool[random.Random(self.seed + index).randrange(len(pool))]
-        ent = self._index._entries.get(iid)
-        if ent is None:
-            raise RuntimeError(f'[booru-live] id {iid} vanished from index')
-        src, _, rating, _rg = ent
-        caption = self._index.caption(iid, self.caption_prefix)
-        if caption is None:
-            for k in range(8):
-                alt = random.Random(self.seed + index * 31 + k).choice(pools)
-                cand = alt[random.Random(self.seed + index * 17 + k).randrange(len(alt))]
-                cap = self._index.caption(cand, self.caption_prefix)
-                if cap is not None:
-                    iid, caption = cand, cap
-                    ent = self._index._entries[cand]
-                    src, _, rating, _rg = ent
-                    break
-        if caption is None:
-            caption = self.caption_prefix
+        iid = None
+        caption = None
+        src = rating = None
+        # ~7% of danbooru metadata ids have no member in the published tars.
+        # Pick candidates until we find one that has both a caption and an
+        # image index entry; otherwise open_media would have to scan a tar.
+        for k in range(16):
+            rng = random.Random(self.seed + index if k == 0 else self.seed + index * 31 + k)
+            pool = rng.choice(pools)
+            cand = pool[random.Random(self.seed + index * 17 + k).randrange(len(pool))]
+            ent = self._index._entries.get(cand)
+            if ent is None:
+                continue
+            csrc, _, crating, _rg = ent
+            if self._is_indexed(csrc, cand) is False:
+                continue
+            cap = self._index.caption(cand, self.caption_prefix)
+            if cap is None:
+                continue
+            iid, caption, src, rating = cand, cap, csrc, crating
+            break
+        if iid is None:
+            raise RuntimeError(f'[booru-live] no captioned, indexed sample found for virtual index {index}')
         ref = f'booru://{src}/{iid % 1000:04d}/{iid}.webp'
         sample = Sample(ref=ref, caption=caption, width=0, height=0, frames=1,
                         meta={'source': src, 'id': iid, 'rating': rating})
@@ -541,6 +966,69 @@ class BooruLiveSource(SampleSource):
     # ------------------------------------------------------------------ HTTP helpers
     def _essence_shard_url(self, shard: int) -> str:
         return f'{MIRROR}/datasets/{ESSENCE_REPO}/resolve/main/train-{shard:06d}.tar'
+
+    # ------------------------------------------------------------------ essence metadata
+    def _essence_meta_urls(self):
+        base = f'{MIRROR}/datasets/{ESSENCE_META_REPO}/resolve/main/data'
+        return [f'{base}/danbooru.parquet', f'{base}/e621.parquet']
+
+    def _load_essence_meta(self, timeout: float = 120.0):
+        """Load the two small essence metadata parquet files (no tar, no image).
+
+        Returns a list of dict rows (md5, image_path, source, rating, caption,
+        caption_bucket, tags, shard, ...).  Both files are ~26/34 MB.
+        """
+        if self._essence_meta_rows is not None:
+            return self._essence_meta_rows
+        with self._essence_meta_lock:
+            if self._essence_meta_rows is not None:
+                return self._essence_meta_rows
+            import pyarrow.parquet as pq
+            rows: list[dict[str, Any]] = []
+            for url in self._essence_meta_urls():
+                pf = pq.ParquetFile(_HTTPRange(url))
+                tbl = pf.read(columns=['md5', 'image_path', 'source', 'rating',
+                                       'caption', 'caption_bucket', 'tags', 'shard',
+                                       'trigger_tag', 'image_width', 'image_height'])
+                rows.extend(tbl.to_pylist())
+            # Keep deterministic order (md5, then shard) and de-duplicate.
+            seen = set()
+            uniq = []
+            for r in sorted(rows, key=lambda r: (str(r.get('md5', '')), str(r.get('shard', '')))):
+                md5 = str(r.get('md5', '')).strip().lower()
+                if not md5 or md5 in seen:
+                    continue
+                seen.add(md5)
+                r['md5'] = md5
+                uniq.append(r)
+            self._essence_meta_rows = uniq
+            self._essence_idx_ready.set()
+            print(f'[booru-live] essence metadata loaded: {len(uniq)} samples', flush=True)
+            return uniq
+
+    def _essence_direct_image_url(self, row: dict[str, Any]) -> str:
+        """Direct per-file URL of an essence image (Clybius mirror).
+
+        Layout: <md5[:2]>/<md5[2:4]>/<image_path>' (image_path is
+        '<md5[:2]>/<md5>.<ext>' in the RicemanT metadata parquet).
+        """
+        md5 = str(row.get('md5', '')).strip().lower()
+        img_path = str(row.get('image_path', '') or '').lstrip('/')
+        if not img_path:
+            img_path = f'{md5[:2]}/{md5}.png'
+        base = img_path.rsplit('/', 1)[-1]
+        return (f'{MIRROR}/datasets/{ESSENCE_IMAGES_REPO}/resolve/main/'
+                f'{md5[:2]}/{md5[2:4]}/{base}')
+
+    def _essence_sources(self):
+        """Return rows split by source: {'danbooru': [...], 'e621': [...]}."""
+        rows = self._load_essence_meta()
+        by_src: dict[str, list[dict[str, Any]]] = {'danbooru': [], 'e621': []}
+        for r in rows:
+            src = str(r.get('source', '')).lower()
+            key = 'e621' if ('e621' in src or 'furry' in src) else 'danbooru'
+            by_src.setdefault(key, []).append(r)
+        return by_src
 
     def _tar_index(self, url: str) -> dict[str, tuple[int, int]]:
         idx = self._tar_indexes.get(url)
@@ -561,6 +1049,55 @@ class BooruLiveSource(SampleSource):
             raise IOError(f'short read {len(data)}/{size} from {url}@{offset}')
         return data
 
+    def _http_range_bytes(self, url: str, offset: int, size: int) -> bytes:
+        """Fetch exactly [offset, offset+size) bytes with one HTTP Range GET.
+
+        Avoids opening _HTTPRange (which does a HEAD on the whole multi-GB
+        file) for every single image.  Retries transient errors.
+        """
+        last = None
+        for attempt in range(5):
+            try:
+                r = self._session.get(url, headers={'Range': f'bytes={offset}-{offset + size - 1}'},
+                                      timeout=180)
+                if r.status_code == 206:
+                    data = r.content
+                elif r.status_code == 200:
+                    data = r.content[offset:offset + size]
+                elif r.status_code == 416:
+                    raise IOError(f'416 for {url}@{offset}+{size}')
+                else:
+                    last = IOError(f'GET range {url} -> {r.status_code}')
+                    if r.status_code not in (408, 425, 429, 500, 502, 503, 504):
+                        raise last
+                    time.sleep(min(8, 2 ** attempt))
+                    continue
+                if len(data) != size:
+                    last = IOError(f'short read {len(data)}/{size} from {url}@{offset}')
+                    time.sleep(min(8, 2 ** attempt))
+                    continue
+                return data
+            except Exception as e:  # noqa: BLE001
+                last = e
+                time.sleep(min(8, 2 ** attempt))
+        raise IOError(str(last))
+
+    def _fetch_essence_image_url(self, url: str) -> bytes:
+        """GET a single per-file essence image (retries transient failures)."""
+        last = None
+        for attempt in range(4):
+            try:
+                r = self._session.get(url, timeout=180)
+                if r.status_code == 200:
+                    return r.content
+                if r.status_code not in (408, 425, 429, 500, 502, 503, 504):
+                    raise IOError(f'GET {url} -> {r.status_code}')
+                last = IOError(f'GET {url} -> {r.status_code}')
+            except Exception as e:  # noqa: BLE001
+                last = e
+            time.sleep(min(10, 2 ** attempt))
+        raise IOError(str(last))
+
     def _tar_lookup(self, url: str, names: list[str]) -> tuple[str, int, int] | None:
         """Find a member by exact basename list; builds the shard index once."""
         try:
@@ -578,12 +1115,46 @@ class BooruLiveSource(SampleSource):
     # ------------------------------------------------------------------ essence
     def _essence_triple(self, shard: int, want_stem: str | None = None,
                         include_img: bool = False):
-        """Yield complete (stem, {'json','txt','img'?}) triples of an essence shard.
+        """Yield (stem, {'json','txt','img'?}) for essence samples of a shard.
 
-        Uses the shard's tar member index so only the small json/txt files
-        (and the image only when explicitly requested) are downloaded.
-        Falls back to a sequential stream if the index cannot be built.
+        Preferred path: read the essence *metadata* parquet (no tar, no image)
+        and, when ``include_img`` is requested, fetch the single image from
+        the per-file mirror (Clybius/booru-essence-images).  Falls back to the
+        legacy tar-index path only if the metadata cannot be loaded.
         """
+        try:
+            rows = self._load_essence_meta()
+        except Exception as e:  # noqa: BLE001
+            print(f'[booru-live] essence metadata unavailable: {type(e).__name__}: {e}; '
+                  f'falling back to tar index', flush=True)
+            rows = None
+        if rows is not None:
+            src_shard = f'train-{shard:06d}.tar'
+            for r in rows:
+                if str(r.get('shard', '')) != src_shard:
+                    continue
+                md5 = str(r.get('md5', ''))
+                if want_stem and md5 != want_stem:
+                    continue
+                j = {'source': r.get('source', ''), 'rating': r.get('rating', 's'),
+                     'tags': r.get('tags', ''), 'caption': r.get('caption', ''),
+                     'image_width': r.get('image_width'), 'image_height': r.get('image_height'),
+                     'shard': src_shard, 'md5': md5}
+                d: dict[str, Any] = {'json': j, 'txt': r.get('caption', '') or ''}
+                if include_img:
+                    raw = self._essence_blobs.pop((shard, md5), None)
+                    if raw is None:
+                        try:
+                            raw = self._fetch_essence_image_url(self._essence_direct_image_url(r))
+                        except Exception as e:  # noqa: BLE001
+                            print(f'[booru-live] essence image fetch failed for {md5}: '
+                                  f'{type(e).__name__}: {str(e)[:80]}', flush=True)
+                            raw = None
+                    if raw is not None:
+                        d['img'] = raw
+                yield md5, d
+            return
+        # Legacy fallback: tar-index path (slow; only used if metadata down).
         url = self._essence_shard_url(shard)
         try:
             idx = self._tar_index(url)
@@ -591,7 +1162,6 @@ class BooruLiveSource(SampleSource):
             print(f'[booru-live] essence shard {shard} index failed: {type(e).__name__}: {e}; '
                   f'falling back to stream scan', flush=True)
             idx = None
-
         if idx is not None:
             stems = {}
             for base in idx:
@@ -606,7 +1176,7 @@ class BooruLiveSource(SampleSource):
                 files = stems.get(stem)
                 if not files or not any(e in files for e in ('png', 'jpg', 'jpeg', 'webp')):
                     continue
-                d: dict[str, Any] = {}
+                d = {}
                 for ext in ('json', 'txt'):
                     base = files.get(ext)
                     if base is None:
@@ -637,8 +1207,6 @@ class BooruLiveSource(SampleSource):
                                 pass
                 yield stem, d
             return
-
-        # Fallback: sequential stream scan (downloads bodies until match).
         pending: dict[str, dict] = {}
         with tarfile.open(fileobj=_range_stream(url), mode='r|') as tf:
             for m in tf:
@@ -714,7 +1282,18 @@ class BooruLiveSource(SampleSource):
         return img.convert('RGB')
 
     def open_media(self, ref: str):
-        """Fetch one image referenced by ``ref`` (tar index + Range read)."""
+        """Fetch one image referenced by ``ref`` (direct offset lookup + Range).
+
+        Fast path (no tar header scanning):
+          * danbooru2026: id -> (tar, offset, size) via the community offset
+            index, then a single Range GET of the member's bytes.
+          * gelbooru2026: id -> (shard, offset, size) derived from metadata
+            (file sizes + ascending-id member order), then one Range GET.
+          * essence: caption/meta from the parquet, image from the per-file
+            Clybius mirror.
+        The old tar-index/sequential fallback is only used if a fast path is
+        unavailable.
+        """
         if not ref.startswith('booru://'):
             raise ValueError(f'bad booru ref: {ref}')
         parts = ref[len('booru://'):].split('/')
@@ -725,7 +1304,6 @@ class BooruLiveSource(SampleSource):
             stem = name.rsplit('.', 1)[0]
             raw = self._essence_blobs.pop((shard_s, stem), None)
             if raw is None:
-                url = self._essence_shard_url(shard_s)
                 for _, d in self._essence_triple(shard_s, want_stem=stem, include_img=True):
                     raw = d.get('img')
                     break
@@ -734,6 +1312,39 @@ class BooruLiveSource(SampleSource):
             return self._decode(raw)
 
         iid = int(name.rsplit('.', 1)[0])
+
+        # --- fast path 1: danbooru community tar offset index ---
+        if src == 'danbooru2026':
+            try:
+                hit = self._danbooru_tar_index.lookup(iid)
+                if hit is not None:
+                    tar_no, off, size = hit
+                    url = self._index.url('danbooru_tar', shard=tar_no, data_source=self.data_source)
+                    return self._decode(self._http_range_bytes(url, off, size))
+            except Exception as e:  # noqa: BLE001
+                print(f'[booru-live] danbooru fast lookup failed for id {iid}: '
+                      f'{type(e).__name__}: {str(e)[:100]}; falling back to tar scan', flush=True)
+
+        # --- fast path 2: gelbooru offsets derived from metadata ---
+        if src == 'gelbooru2026':
+            try:
+                hit = self._gelbooru_offsets.lookup(iid)
+                if hit is not None:
+                    gshard, off, size = hit
+                    url = self._index.url('gelbooru_tar', shard=gshard, data_source=self.data_source)
+                    return self._decode(self._http_range_bytes(url, off, size))
+            except Exception as e:  # noqa: BLE001
+                print(f'[booru-live] gelbooru fast lookup failed for id {iid}: '
+                      f'{type(e).__name__}: {str(e)[:100]}; falling back to tar scan', flush=True)
+
+        # --- legacy fallback: scanning a multi-GB tar header by header over
+        # HTTP takes minutes per shard.  It is opt-in only; by default fail
+        # loudly instead of silently burning tens of minutes per sample.
+        if not self._allow_tar_scan:
+            raise FileNotFoundError(
+                f'{ref}: no direct image lookup for {src} id {iid} '
+                f'(danbooru index miss or gelbooru offset map unavailable). '
+                f'Set allow_tar_scan = true in [source] to enable the slow tar scan fallback.')
         url = self._index.url(f'{src}_tar', shard=shard_s, data_source=self.data_source)
         candidates = [name, f'{iid}.webp', f'{iid}.jpg', f'{iid}.jpeg', f'{iid}.png']
         try:

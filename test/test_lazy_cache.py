@@ -282,7 +282,7 @@ def test_booru_live_source_with_mocked_range(tmp_path):
     idx._rg_cache[( 'danbooru2026', 0)] = {1001: 'blue_eyes 1girl'}
     idx._ready.set()
 
-    src = bl.BooruLiveSource({'sources': ['danbooru2026'], 'max_samples': 2})
+    src = bl.BooruLiveSource({'sources': ['danbooru2026'], 'max_samples': 2, 'allow_tar_scan': True})
     monkeypatch.setattr(src, '_index', idx)
     sample = src.get(0)
     assert sample.ref == 'booru://danbooru2026/0001/1001.webp'
@@ -651,3 +651,62 @@ def test_config_copy_redacts_secrets(tmp_path):
     assert 'a/b' in text and 'anima' in text and 'private = true' in text
     # original untouched
     assert 'ms-secret' in src.read_text(encoding='utf-8')
+
+
+def test_gelbooru_offset_formula_matches_tar_layout(tmp_path):
+    """Offsets derived from (id, file_size) + ascending-id order must match tarfile."""
+    import numpy as np
+    _install_stubs()
+    import lazy_cache.booru_live as bl
+    ids = [1001, 2001, 5001, 9001, 12001]
+    payloads = [bytes([i]) * (300 * i + 17) for i in range(len(ids))]
+    tar_path = tmp_path / '0001.tar'
+    with tarfile.open(tar_path, 'w') as tf:
+        d = tarfile.TarInfo('0001'); d.type = tarfile.DIRTYPE; d.size = 0
+        tf.addfile(d)
+        for iid, data in zip(ids, payloads):
+            info = tarfile.TarInfo(f'0001/{iid}.webp')
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    want = {}
+    with tarfile.open(tar_path, 'r:') as tf:
+        for m in tf:
+            if m.isfile():
+                want[int(m.name.rsplit('/', 1)[-1].split('.')[0])] = (m.offset_data, m.size)
+    # Same math as _GelbooruTarOffsets._load
+    ssz = np.array([len(x) for x in payloads], dtype=np.int64)
+    pad = ((ssz + 511) // 512) * 512
+    head_pos = 512 + np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(512 + pad[:-1], dtype=np.int64)))
+    off = head_pos + 512
+    for k, iid in enumerate(ids):
+        assert (int(off[k]), int(ssz[k])) == want[iid]
+
+
+def test_booru_get_skips_ids_missing_from_image_index():
+    _install_stubs()
+    import lazy_cache.booru_live as bl
+
+    idx = bl._Index(['danbooru2026'], {'sfw': 100, 'nsfw': 0})
+    for iid in range(1000, 1080):
+        idx._entries[iid] = ('danbooru2026', 'sfw', 'g', 0)
+        idx._by_bucket['sfw'].append(iid)
+    idx._counts['sfw'] = 80
+    idx._rg_cache[('danbooru2026', 0)] = {iid: 'blue_eyes 1girl' for iid in range(1000, 1080)}
+    idx._ready.set()
+
+    monkeypatch = pytest.MonkeyPatch()
+    # Offline: neither the metadata scan thread nor index warm-up should start.
+    monkeypatch.setattr(bl._Index, 'start', lambda self: None)
+    monkeypatch.setattr(bl.BooruLiveSource, '_start_background', lambda self: None)
+
+    src = bl.BooruLiveSource({'sources': ['danbooru2026'], 'max_samples': 20, 'nl_ratio': 0.0,
+                              'include_essence': False})
+    src._index = idx
+    # Half the ids have no image-index entry (like ~7% of danbooru metadata).
+    monkeypatch.setattr(bl.BooruLiveSource, '_is_indexed',
+                        lambda self, source, iid: iid % 2 == 0)
+    for i in range(10):
+        s = src.get(i)
+        assert s.meta['id'] % 2 == 0, 'sampled an id without image-index entry'
+        assert s.caption, 'sampled without caption'
+    monkeypatch.undo()
