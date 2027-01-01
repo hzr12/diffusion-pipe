@@ -32,3 +32,8 @@ comfy-kitchen
 comfy-aimdo
 scipy
 av>=16.0.0
+# lazy_cache / booru_live streaming data source (HTTP Range + parquet)
+pyarrow
+requests
+# auto_upload (ModelScope upload/resume); CLI alternative: upload_command
+modelscope
