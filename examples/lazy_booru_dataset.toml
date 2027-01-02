@@ -11,6 +11,8 @@ enabled = true
 max_size_gb = 5.0          # constant on-disk LRU budget for latents + embeddings
 warmup_samples = 128       # how many virtual samples to resolve before step 1
 eviction_batch = 16
+prefetch_samples = 16      # async prefetch: upcoming samples per AR bucket (0 = off)
+prefetch_workers = 2       # async prefetch: global concurrent download threads
 
 [source]
 plugin = 'booru_live'

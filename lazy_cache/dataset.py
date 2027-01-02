@@ -28,6 +28,8 @@ import json
 import math
 import os
 import sys
+import threading
+from collections import deque
 from inspect import signature
 from pathlib import Path
 
@@ -149,7 +151,8 @@ class LazySizeBucketDataset:
                  num_text_encoders: int, vae_supports_audio: bool = False,
                  access: _LazySampleAccess | None = None,
                  latent_cache: LazyCache | None = None,
-                 text_embedding_caches: list[LazyCache] | None = None):
+                 text_embedding_caches: list[LazyCache] | None = None,
+                 prefetch_semaphore: threading.Semaphore | None = None):
         self.sample_ids = [int(i) for i in sample_ids]
         self.eager_samples = eager_samples
         self.size_bucket = size_bucket
@@ -169,7 +172,164 @@ class LazySizeBucketDataset:
         self.text_embedding_datasets = []
         self.latent_cache = latent_cache
         self.text_embedding_caches = list(text_embedding_caches or [])
+        # --- asynchronous data fetching + CPU preprocessing -----------------
+        # ``prefetch_samples`` = how many upcoming samples (per bucket) are
+        # kept ready by background worker threads.  Workers only do network
+        # I/O (caption + image) and PIL/torchvision CPU preprocessing; VAE /
+        # text-encoder GPU work stays on the training thread, which is the
+        # thread that owns the DeepSpeed model state.
+        self.prefetch_samples = max(0, int(directory_config.get('prefetch_samples', 0) or 0))
+        # global concurrency cap (shared across all buckets of a LazyLRUDataset)
+        self.prefetch_workers = max(1, int(directory_config.get('prefetch_workers', 2) or 2))
+        self._pf_sem = prefetch_semaphore
+        self._pf_cond = threading.Condition()
+        self._pf_pending: deque[int] = deque()          # queued sample ids
+        self._pf_pending_set: set[int] = set()
+        self._pf_busy: set[int] = set()                 # workers preparing these
+        self._pf_ready: dict[int, tuple] = {}            # sid -> (Sample, CPU tensor)
+        self._pf_failed: dict[int, BaseException] = {}
+        self._pf_stop = False
+        self._pf_threads: list[threading.Thread] = []
+        self._pf_hits = 0
+        self._pf_misses = 0
         self.build_iteration_order()
+
+    # ------------------------------------------------------------ prefetching
+    def prefetch_start(self) -> None:
+        """Start background download/preprocess workers (idempotent)."""
+        if self.prefetch_samples <= 0 or self._pf_threads:
+            return
+        # At most a few workers per bucket; the shared semaphore caps the
+        # total number of simultaneous HTTP downloads across all buckets.
+        n_threads = min(self.prefetch_workers, self.prefetch_samples)
+        for w in range(n_threads):
+            t = threading.Thread(target=self._pf_loop, daemon=True,
+                                 name=f'lazy-prefetch-{w}')
+            t.start()
+            self._pf_threads.append(t)
+        # Pre-fill the look-ahead window before the first __getitem__.
+        self._pf_fill(-1)
+
+    def prefetch_stop(self) -> None:
+        with self._pf_cond:
+            self._pf_stop = True
+            self._pf_cond.notify_all()
+
+    def _pf_loop(self) -> None:
+        while True:
+            with self._pf_cond:
+                while not self._pf_pending and not self._pf_stop:
+                    self._pf_cond.wait(timeout=0.5)
+                if self._pf_stop:
+                    return
+                sid = self._pf_pending.popleft()
+                self._pf_pending_set.discard(sid)
+                self._pf_busy.add(sid)
+            tensor = None
+            ready_sample = None
+            try:
+                if self._pf_sem is not None:
+                    self._pf_sem.acquire()
+                try:
+                    lst = self.latent_cache
+                    contains = getattr(lst, 'contains', None) if lst is not None else None
+                    if not (callable(contains) and contains(sid)):
+                        sample = self._get_sample(sid)
+                        spec = (None, sample.ref)
+                        if not (callable(contains) and contains(sid)):
+                            tensor = self.access(spec, None, self.size_bucket)[0][0]
+                            ready_sample = sample
+                finally:
+                    if self._pf_sem is not None:
+                        self._pf_sem.release()
+            except Exception as e:  # noqa: BLE001 - prefetch must never kill training
+                with self._pf_cond:
+                    self._pf_busy.discard(sid)
+                    self._pf_failed[sid] = e
+                    self._pf_cond.notify_all()
+                if not isinstance(e, (OSError, IOError)):
+                    print(f'[lazy-prefetch] sample {sid} failed: {type(e).__name__}: {e}',
+                          flush=True)
+                continue
+            with self._pf_cond:
+                self._pf_busy.discard(sid)
+                if tensor is not None:
+                    # Keep the exact Sample (ref + caption) that was
+                    # downloaded with this tensor: the main thread must not
+                    # re-resolve the source (which could return a different
+                    # sample on transient errors / cache churn).
+                    self._pf_ready[sid] = (ready_sample, tensor)
+                self._pf_cond.notify_all()
+
+    def _pf_fill(self, raw_idx: int) -> None:
+        """Schedule look-ahead samples for background download/preprocessing."""
+        if self.prefetch_samples <= 0 or not self._pf_threads:
+            return
+        order = self.iteration_order
+        n = len(order)
+        total = int(n * self.num_repeats)
+        end = min(total, int(raw_idx) + 1 + self.prefetch_samples)
+        sids: list[int] = []
+        seen: set[int] = set()
+        for p in range(int(raw_idx) + 1, end):
+            sid = order[p % n][0]
+            if sid not in seen:
+                seen.add(sid)
+                sids.append(sid)
+        if not sids:
+            return
+        with self._pf_cond:
+            known = set(self._pf_ready) | self._pf_pending_set | self._pf_busy | set(self._pf_failed)
+            todo = [s for s in sids if s not in known]
+        if not todo:
+            return
+        lst = self.latent_cache
+        contains = getattr(lst, 'contains', None) if lst is not None else None
+        if callable(contains):
+            # Cache probe outside _pf_cond: get_or_compute holds the cache lock
+            # while calling compute_fn, which must never wait for _pf_cond.
+            todo = [s for s in todo if not contains(s)]
+        if not todo:
+            return
+        with self._pf_cond:
+            for sid in todo:
+                if (sid in self._pf_pending_set or sid in self._pf_busy
+                        or sid in self._pf_ready or sid in self._pf_failed):
+                    continue
+                self._pf_pending.append(sid)
+                self._pf_pending_set.add(sid)
+            self._pf_cond.notify_all()
+
+    def _pf_take(self, sample_id: int):
+        """Get the prefetched (Sample, CPU tensor) for the sample the main
+        thread needs, or None on a miss.
+
+        Must be called *without* the LazyCache lock held (the worker may need
+        it for the cache probe).  Waits for an in-flight worker that started
+        earlier instead of downloading the same image twice.
+        """
+        with self._pf_cond:
+            if sample_id in self._pf_busy and not self._pf_stop:
+                # Worker already started on this sample; wait for it.
+                while sample_id in self._pf_busy and not self._pf_stop:
+                    self._pf_cond.wait(timeout=1.0)
+            if sample_id in self._pf_pending_set:
+                self._pf_pending_set.discard(sample_id)
+                try:
+                    self._pf_pending.remove(sample_id)
+                except ValueError:
+                    pass
+            ready = self._pf_ready.pop(sample_id, None)
+            failed = self._pf_failed.pop(sample_id, None)
+            self._pf_cond.notify_all()
+        if ready is not None:
+            self._pf_hits += 1
+            return ready
+        self._pf_misses += 1
+        if failed is not None:
+            print(f'[lazy-prefetch] sample {sample_id} prefetch failed '
+                  f'({type(failed).__name__}: {failed}); retrying synchronously', flush=True)
+        return None
 
     def _get_sample(self, sample_id: int) -> Sample:
         if sample_id in self.eager_samples:
@@ -202,17 +362,27 @@ class LazySizeBucketDataset:
         return pipe.value
 
     def __getitem__(self, idx):
-        idx = idx % len(self.iteration_order)
+        raw_idx = int(idx)
+        idx = raw_idx % len(self.iteration_order)
         sample_id, caption_number = self.iteration_order[idx]
-        sample = self._get_sample(sample_id)
+        # Queue downloads for the next samples, then (if a worker already has
+        # this sample) collect its CPU tensor before entering the cache lock.
+        self._pf_fill(raw_idx)
+        prefetched = self._pf_take(sample_id) if self._pf_threads else None
+        if prefetched is not None:
+            sample, tensor = prefetched
+        else:
+            sample, tensor = self._get_sample(sample_id), None
         caption = sample.caption or ''
         spec = (None, sample.ref)
 
         # 1) VAE latent: compute on demand in the training process.
         def _compute_latent(_idx):
-            tensor = self.access(spec, None, self.size_bucket)[0][0]
+            t = tensor
+            if t is None:
+                t = self.access(spec, None, self.size_bucket)[0][0]
             audio_list = [None] if self.vae_supports_audio else None
-            return self._service([0, tensor.unsqueeze(0).contiguous(), None, audio_list])
+            return self._service([0, t.unsqueeze(0).contiguous(), None, audio_list])
 
         result = self.latent_cache.get_or_compute(sample_id, compute_fn=_compute_latent)
         ret = {k: (v[0] if torch.is_tensor(v) and v.shape[0] == 1 else v) for k, v in result.items()}
@@ -257,8 +427,11 @@ class LazyLRUDataset(Dataset):
     def __init__(self, dataset_config, model, skip_dataset_validation=False):
         super(Dataset, self).__init__()
         self.dataset_config = dataset_config
+        _lazy_cfg = dataset_config.get('lazy_cache', {})
         # Same defaults as upstream DirectoryDataset._set_defaults().
         for directory_config in dataset_config['directory']:
+            directory_config.setdefault('prefetch_samples', int(_lazy_cfg.get('prefetch_samples', 0) or 0))
+            directory_config.setdefault('prefetch_workers', int(_lazy_cfg.get('prefetch_workers', 2) or 2))
             directory_config.setdefault('shuffle_metadata', True)
             directory_config.setdefault('shuffle_tags', False)
             directory_config.setdefault('caption_prefix', '')
@@ -333,6 +506,7 @@ class LazyLRUDataset(Dataset):
         ]
         self.directory_datasets = []  # compat with upstream hooks
         self.size_bucket_datasets = []
+        self._pf_semaphore = None
         self._bound = False
 
     def bind_queue(self, manager_queue=None):
@@ -351,6 +525,8 @@ class LazyLRUDataset(Dataset):
         if warmup is not None:
             warmup(int(self.dataset_config.get('lazy_cache', {}).get('warmup_samples', 128)))
         self._bucket_samples(self.manager)
+        for sbd in self.size_bucket_datasets:
+            sbd.prefetch_start()
         self._bound = True
 
     @staticmethod
@@ -418,6 +594,10 @@ class LazyLRUDataset(Dataset):
                 eager[i] = sample
 
         self.size_bucket_datasets = []
+        pf_workers = max(1, int(self.lazy_config.get('prefetch_workers', 2) or 2))
+        pf_samples = max(0, int(self.lazy_config.get('prefetch_samples', 0) or 0))
+        if pf_samples > 0:
+            self._pf_semaphore = threading.Semaphore(pf_workers)
         for bucket in sorted(by_bucket.keys(), key=str):
             ids, eager = by_bucket[bucket]
             sbd = LazySizeBucketDataset(
@@ -425,6 +605,7 @@ class LazyLRUDataset(Dataset):
                 self.num_text_encoders, self.vae_supports_audio, access=self.access,
                 latent_cache=self.latent_cache,
                 text_embedding_caches=self.text_embedding_caches,
+                prefetch_semaphore=self._pf_semaphore,
             )
             self.size_bucket_datasets.append(sbd)
         if not self.size_bucket_datasets:
@@ -440,6 +621,10 @@ class LazyLRUDataset(Dataset):
         Dataset.post_init(self, data_parallel_rank, data_parallel_world_size,
                            per_device_batch_size, gradient_accumulation_steps,
                            per_device_batch_size_image)
+
+    def prefetch_stop(self):
+        for sbd in self.size_bucket_datasets:
+            sbd.prefetch_stop()
 
     def cache_metadata(self, *args, **kwargs):
         pass

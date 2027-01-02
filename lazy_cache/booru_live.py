@@ -328,7 +328,16 @@ class _Index:
     _rg_cache: OrderedDict = field(default_factory=OrderedDict)
     _ready: threading.Event = field(default_factory=threading.Event)
     _errors: list[str] = field(default_factory=list)
-    _readers: dict = field(default_factory=dict)
+    # pyarrow ParquetFile / _HTTPRange keep a mutable seek position, so every
+    # thread gets its own reader (prefetch workers call caption() concurrently).
+    _readers_local: threading.local = field(default_factory=threading.local)
+    _caption_inflight: dict = field(default_factory=dict)  # (src, rg) -> threading.Event
+
+    def _note_error(self, msg: str):
+        with self._lock:
+            self._errors.append(msg)
+            if len(self._errors) > 12:
+                del self._errors[:-12]
 
     def start(self):
         t = threading.Thread(target=self._scan, kwargs={'data_source': self.data_source},
@@ -403,7 +412,7 @@ class _Index:
                             self._by_bucket[b].append(int(iid))
                             self._counts[b] += 1
         except Exception as e:  # noqa: BLE001
-            self._errors.append(f'{type(e).__name__}: {e}')
+            self._note_error(f'index: {type(e).__name__}: {e}')
             print(f'[booru-live] index error: {e}', flush=True)
         finally:
             self._ready.set()
@@ -418,19 +427,9 @@ class _Index:
         if ent is None:
             return None
         src, _, rating, rg = ent
-        key = (src, rg)
-        with self._lock:
-            mapping = self._rg_cache.get(key)
-            if mapping is not None:
-                self._rg_cache.move_to_end(key)
+        mapping = self._caption_mapping(src, rg)
         if mapping is None:
-            mapping = self._fetch_captions(src, rg)
-            if mapping is None:
-                return None
-            with self._lock:
-                self._rg_cache[key] = mapping
-                while len(self._rg_cache) > self.caption_cache_rgs:
-                    self._rg_cache.popitem(last=False)
+            return None
         tags = mapping.get(image_id)
         if tags is None:
             return None
@@ -439,43 +438,104 @@ class _Index:
             return None
         return caption_prefix + tags_to_caption(tag_list, rating)
 
+    def _caption_mapping(self, src: str, rg: int):
+        """Return the caption mapping for (src, rg), fetching it at most once
+        at a time and retrying transient network failures.
+
+        Caption reads go over HTTP Range on a multi-hundred-MB parquet and can
+        fail transiently (timeouts / 502 / shortened connections).  A failure
+        used to make ``caption()`` return None for every sample in that row
+        group, which eventually exhausted the 16 candidate picks in
+        ``BooruLiveSource.get()`` and killed the training run after hours.
+        """
+        key = (src, rg)
+        with self._lock:
+            mapping = self._rg_cache.get(key)
+            if mapping is not None:
+                self._rg_cache.move_to_end(key)
+                return mapping
+            waiter = self._caption_inflight.get(key)
+            if waiter is None:
+                waiter = threading.Event()
+                self._caption_inflight[key] = waiter
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            # Another thread (a prefetch worker / the training thread) is
+            # already fetching this row group: wait for it instead of issuing
+            # a duplicate HTTP Range read.
+            waiter.wait()
+            with self._lock:
+                mapping = self._rg_cache.get(key)
+                if mapping is not None:
+                    self._rg_cache.move_to_end(key)
+                return mapping
+        try:
+            mapping = self._fetch_captions(src, rg)
+            if mapping is not None:
+                with self._lock:
+                    self._rg_cache[key] = mapping
+                    self._rg_cache.move_to_end(key)
+                    while len(self._rg_cache) > self.caption_cache_rgs:
+                        self._rg_cache.popitem(last=False)
+            return mapping
+        finally:
+            with self._lock:
+                self._caption_inflight.pop(key, None)
+            waiter.set()
+
     def _caption_reader(self, src: str):
-        """Return a persistent pyarrow ParquetFile for *src* (open once).
+        """Return this thread's persistent pyarrow ParquetFile for *src*.
 
         Before, every row-group caption fetch re-ran HEAD + footer read on a
         multi-GB parquet, costing ~1s extra per new row group.
         """
-        with self._lock:
-            pf = self._readers.get(src)
+        readers = getattr(self._readers_local, 'readers', None)
+        if readers is None:
+            readers = {}
+            self._readers_local.readers = readers
+        pf = readers.get(src)
         if pf is not None:
             return pf
         import pyarrow.parquet as pq
         pf = pq.ParquetFile(_HTTPRange(self.url(f'{src}_parquet')))
-        with self._lock:
-            self._readers[src] = pf
+        readers[src] = pf
         return pf
 
     def _fetch_captions(self, src: str, rg: int) -> dict | None:
-        try:
-            if src == 'danbooru2026':
-                pf = self._caption_reader(src)
-                tbl = pf.read_row_group(rg, columns=['id', 'tag_string'])
-                return {int(i): t for i, t in zip(tbl.column('id').to_pylist(),
-                                                  tbl.column('tag_string').to_pylist())}
-            # gelbooru2026: id column is image_id; tags live in the nested
-            # 'extra' struct field 'tags' (a list of strings) — there is no
-            # top-level 'extra.tags' column.
-            if src != 'gelbooru2026':
-                raise ValueError(f'unknown booru source: {src}')
-            pf = self._caption_reader(src)
-            tbl = pf.read_row_group(rg, columns=['image_id', 'extra.tags'])
-            out = {}
-            for i, e in zip(tbl.column('image_id').to_pylist(), tbl.column('extra').to_pylist()):
-                out[int(i)] = (e or {}).get('tags') if isinstance(e, dict) else None
-            return out
-        except Exception as e:  # noqa: BLE001
-            self._errors.append(f'caption rg{rg}: {type(e).__name__}: {e}')
+        if src not in ('danbooru2026', 'gelbooru2026'):
+            self._note_error(f'caption rg{rg}: unknown booru source {src}')
             return None
+        last = None
+        for attempt in range(3):
+            try:
+                pf = self._caption_reader(src)
+                if src == 'danbooru2026':
+                    tbl = pf.read_row_group(rg, columns=['id', 'tag_string'])
+                    return {int(i): t for i, t in zip(tbl.column('id').to_pylist(),
+                                                      tbl.column('tag_string').to_pylist())}
+                # gelbooru2026: id column is image_id; tags live in the nested
+                # 'extra' struct field 'tags' (a list of strings) — there is no
+                # top-level 'extra.tags' column.
+                tbl = pf.read_row_group(rg, columns=['image_id', 'extra.tags'])
+                out = {}
+                for i, e in zip(tbl.column('image_id').to_pylist(), tbl.column('extra').to_pylist()):
+                    out[int(i)] = (e or {}).get('tags') if isinstance(e, dict) else None
+                return out
+            except Exception as e:  # noqa: BLE001
+                last = e
+                # Drop this thread's reader: its HTTP Range stream / connection
+                # may be in an undefined state, so the retry opens a fresh one.
+                readers = getattr(self._readers_local, 'readers', None)
+                if readers is not None:
+                    readers.pop(src, None)
+                if attempt < 2:
+                    time.sleep(min(8.0, 1.5 * (2 ** attempt)))
+        msg = f'caption {src} rg{rg}: {type(last).__name__}: {last}'
+        self._note_error(msg)
+        print(f'[booru-live] {msg} (gave up after retries)', flush=True)
+        return None
 
 
 class _DanbooruTarIndex:
@@ -731,12 +791,17 @@ class _GelbooruTarOffsets:
     def lookup(self, image_id: int):
         """Return (shard, data_offset, size) or None if the id is unknown."""
         if self._per is None:
-            if self._error is None or time.monotonic() - self._error_at >= 60:
-                if self._error is not None:
-                    self._error = None
-                    self._ready.clear()
-                    self._load()
-                self._ready.wait(180)
+            # Several prefetch workers may look up concurrently while the
+            # background load is still running / failed: single-flight the
+            # retry instead of running _load() several times in parallel.
+            with self._lock:
+                if self._per is None:
+                    if self._error is None or time.monotonic() - self._error_at >= 60:
+                        if self._error is not None:
+                            self._error = None
+                            self._ready.clear()
+                            self._load()
+                    self._ready.wait(180)
         per = self._per
         if per is None:
             raise IOError(f'gelbooru offset map unavailable: {self._error}')
@@ -795,7 +860,10 @@ class BooruLiveSource(SampleSource):
         self._index.start()
         self._cache: OrderedDict[int, Sample] = OrderedDict()
         self._sample_cache_size = int(config.get('sample_cache_size', 200000))
+        # requests.Session is NOT thread-safe: give each prefetch thread its own.
         self._session = _session()
+        self._session_local = threading.local()
+        self._state_lock = threading.Lock()
         self._tar_indexes: OrderedDict[str, dict[str, tuple[int, int]]] = OrderedDict()
         self._tar_index_max = int(config.get('tar_index_cache', 64))
         self._essence_meta: OrderedDict[tuple[int, str], tuple[str, bool, str]] = OrderedDict()
@@ -818,15 +886,25 @@ class BooruLiveSource(SampleSource):
         self._background_started = False
         self._dan_index_ready = threading.Event()
 
+    def _http(self) -> requests.Session:
+        """Per-thread requests.Session (Session is not safe for concurrent use)."""
+        s = getattr(self._session_local, 'session', None)
+        if s is None:
+            s = _session()
+            self._session_local.session = s
+        return s
+
     def _start_background(self):
         """Start index warm-up threads once (also called by warmup()/first get()).
 
         Kept out of __init__ so constructing the source (e.g. in offline unit
         tests or when probing configs) performs no network I/O by itself.
+        Thread-safe: prefetch workers call get() concurrently.
         """
-        if self._background_started:
-            return
-        self._background_started = True
+        with self._state_lock:
+            if self._background_started:
+                return
+            self._background_started = True
         if 'gelbooru2026' in self.sources:
             self._gelbooru_offsets.start()
         if 'danbooru2026' in self.sources:
@@ -875,16 +953,18 @@ class BooruLiveSource(SampleSource):
 
     def peek(self, index: int):
         """Cheap dimension probe: return cached Sample, else None (unknown dims)."""
-        s = self._cache.get(index)
-        if s is not None:
-            self._cache.move_to_end(index)
-        return s
+        with self._state_lock:
+            s = self._cache.get(index)
+            if s is not None:
+                self._cache.move_to_end(index)
+            return s
 
     def _cache_put(self, index: int, sample: Sample):
-        self._cache[index] = sample
-        self._cache.move_to_end(index)
-        while len(self._cache) > self._sample_cache_size:
-            self._cache.popitem(last=False)
+        with self._state_lock:
+            self._cache[index] = sample
+            self._cache.move_to_end(index)
+            while len(self._cache) > self._sample_cache_size:
+                self._cache.popitem(last=False)
 
     @staticmethod
     def _nl_flags(index: int, nl_ratio: float, e621_ratio: float) -> tuple[bool, bool]:
@@ -919,9 +999,11 @@ class BooruLiveSource(SampleSource):
         """Resolve a virtual index to a concrete (source, shard, id) + caption."""
         self._start_background()
         self._wait_index()
-        if index in self._cache:
-            self._cache.move_to_end(index)
-            return self._cache[index]
+        with self._state_lock:
+            cached = self._cache.get(index)
+            if cached is not None:
+                self._cache.move_to_end(index)
+                return cached
         use_nl, use_e621 = self._nl_flags(index, self.nl_ratio, self.nl_e621_ratio)
         if use_nl and self.include_essence:
             sample = self._essence_sample(index, use_e621)
@@ -940,23 +1022,43 @@ class BooruLiveSource(SampleSource):
         # ~7% of danbooru metadata ids have no member in the published tars.
         # Pick candidates until we find one that has both a caption and an
         # image index entry; otherwise open_media would have to scan a tar.
-        for k in range(16):
-            rng = random.Random(self.seed + index if k == 0 else self.seed + index * 31 + k)
-            pool = rng.choice(pools)
-            cand = pool[random.Random(self.seed + index * 17 + k).randrange(len(pool))]
-            ent = self._index._entries.get(cand)
-            if ent is None:
-                continue
-            csrc, _, crating, _rg = ent
-            if self._is_indexed(csrc, cand) is False:
-                continue
-            cap = self._index.caption(cand, self.caption_prefix)
-            if cap is None:
-                continue
-            iid, caption, src, rating = cand, cap, csrc, crating
-            break
+        #
+        # Caption reads come from remote parquet row groups over HTTP Range.
+        # A single transient network failure used to make all 16 candidate
+        # captions come back None and raised "no captioned, indexed sample",
+        # killing a multi-hour run.  Retry a few rounds with fresh candidates
+        # (and the caption reader itself retries inside _fetch_captions).
+        last_errors: list[str] = []
+        rounds = 3
+        for rnd in range(rounds):
+            for k in range(16):
+                rng = random.Random(self.seed + index if k == 0 else self.seed + index * 31 + k)
+                pool = rng.choice(pools)
+                cand = pool[random.Random(self.seed + index * 17 + k + rnd * 97).randrange(len(pool))]
+                try:
+                    ent = self._index._entries.get(cand)
+                    if ent is None:
+                        continue
+                    csrc, _, crating, _rg = ent
+                    if self._is_indexed(csrc, cand) is False:
+                        continue
+                    cap = self._index.caption(cand, self.caption_prefix)
+                    if cap is None:
+                        continue
+                except Exception as e:  # noqa: BLE001 - one bad candidate must not kill the run
+                    last_errors.append(f'{type(e).__name__}: {e}')
+                    continue
+                iid, caption, src, rating = cand, cap, csrc, crating
+                break
+            if iid is not None:
+                break
+            if rnd + 1 < rounds:
+                time.sleep(2.0)
         if iid is None:
-            raise RuntimeError(f'[booru-live] no captioned, indexed sample found for virtual index {index}')
+            errs = (list(self._index._errors[-3:]) + last_errors[-3:])
+            raise RuntimeError(
+                f'[booru-live] no captioned, indexed sample found for virtual index {index} '
+                f'after {rounds} rounds; errors={errs}')
         ref = f'booru://{src}/{iid % 1000:04d}/{iid}.webp'
         sample = Sample(ref=ref, caption=caption, width=0, height=0, frames=1,
                         meta={'source': src, 'id': iid, 'rating': rating})
@@ -1031,14 +1133,16 @@ class BooruLiveSource(SampleSource):
         return by_src
 
     def _tar_index(self, url: str) -> dict[str, tuple[int, int]]:
-        idx = self._tar_indexes.get(url)
-        if idx is not None:
-            self._tar_indexes.move_to_end(url)
-            return idx
+        with self._state_lock:
+            idx = self._tar_indexes.get(url)
+            if idx is not None:
+                self._tar_indexes.move_to_end(url)
+                return idx
         idx = build_tar_member_index(url)
-        self._tar_indexes[url] = idx
-        while len(self._tar_indexes) > self._tar_index_max:
-            self._tar_indexes.popitem(last=False)
+        with self._state_lock:
+            self._tar_indexes[url] = idx
+            while len(self._tar_indexes) > self._tar_index_max:
+                self._tar_indexes.popitem(last=False)
         return idx
 
     def _read_member(self, url: str, offset: int, size: int) -> bytes:
@@ -1058,8 +1162,8 @@ class BooruLiveSource(SampleSource):
         last = None
         for attempt in range(5):
             try:
-                r = self._session.get(url, headers={'Range': f'bytes={offset}-{offset + size - 1}'},
-                                      timeout=180)
+                r = self._http().get(url, headers={'Range': f'bytes={offset}-{offset + size - 1}'},
+                                     timeout=180)
                 if r.status_code == 206:
                     data = r.content
                 elif r.status_code == 200:
@@ -1087,7 +1191,7 @@ class BooruLiveSource(SampleSource):
         last = None
         for attempt in range(4):
             try:
-                r = self._session.get(url, timeout=180)
+                r = self._http().get(url, timeout=180)
                 if r.status_code == 200:
                     return r.content
                 if r.status_code not in (408, 425, 429, 500, 502, 503, 504):
@@ -1142,7 +1246,8 @@ class BooruLiveSource(SampleSource):
                      'shard': src_shard, 'md5': md5}
                 d: dict[str, Any] = {'json': j, 'txt': r.get('caption', '') or ''}
                 if include_img:
-                    raw = self._essence_blobs.pop((shard, md5), None)
+                    with self._state_lock:
+                        raw = self._essence_blobs.pop((shard, md5), None)
                     if raw is None:
                         try:
                             raw = self._fetch_essence_image_url(self._essence_direct_image_url(r))
@@ -1260,9 +1365,10 @@ class BooruLiveSource(SampleSource):
                     ref = f'booru://essence/{shard:06d}/{stem}.png'
                     if d.get('img') is not None:
                         # Only fake/mocked triples provide this; keep bounded.
-                        self._essence_blobs[(shard, stem)] = d['img']
-                        while len(self._essence_blobs) > self._essence_blob_max:
-                            self._essence_blobs.popitem(last=False)
+                        with self._state_lock:
+                            self._essence_blobs[(shard, stem)] = d['img']
+                            while len(self._essence_blobs) > self._essence_blob_max:
+                                self._essence_blobs.popitem(last=False)
                     return Sample(ref=ref, caption=self.caption_prefix + caption,
                                   width=0, height=0, frames=1,
                                   meta={'source': 'essence', 'shard': shard, 'stem': stem,
@@ -1302,7 +1408,8 @@ class BooruLiveSource(SampleSource):
         src, shard_s, name = parts[0], int(parts[1]), parts[2]
         if src == 'essence':
             stem = name.rsplit('.', 1)[0]
-            raw = self._essence_blobs.pop((shard_s, stem), None)
+            with self._state_lock:
+                raw = self._essence_blobs.pop((shard_s, stem), None)
             if raw is None:
                 for _, d in self._essence_triple(shard_s, want_stem=stem, include_img=True):
                     raw = d.get('img')

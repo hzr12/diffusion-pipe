@@ -10,6 +10,7 @@ from deepspeed.utils.logging import logger
 
 from utils.common import is_main_process
 from utils import common
+import threading
 
 
 def convert_state_dict_dtype(state_dict, dtype):
@@ -43,6 +44,66 @@ def need_to_checkpoint(config, epoch=None):
     result = [checkpoint]
     torch.distributed.broadcast_object_list(result, src=0)
     return result[0]
+
+
+_ENQUEUE_EXECUTOR = None
+_ENQUEUE_EXECUTOR_LOCK = threading.Lock()
+
+
+def _enqueue_artifact_async(mgr, local_path, rel, kind, step):
+    """Fingerprint + enqueue one saved artifact on a sequential background worker.
+
+    The sha256 of a plain `model.safetensors` (several GB) can take seconds, so
+    doing it in `Saver.save_model()` used to stall the training loop.  A single
+    daemon worker keeps FIFO order (older saves are enqueued first) and never
+    blocks the caller.  Upload errors can never crash training.
+    """
+    global _ENQUEUE_EXECUTOR
+    import queue as _queue
+    with _ENQUEUE_EXECUTOR_LOCK:
+        if _ENQUEUE_EXECUTOR is None:
+            q: _queue.Queue = _queue.Queue()
+
+            def _worker():
+                while True:
+                    try:
+                        mgr_, path_, rel_, kind_, step_ = q.get()
+                    except Exception:  # pragma: no cover
+                        continue
+                    try:
+                        from auto_upload.uploader import UploadTask, _fingerprint
+                        sha = _fingerprint(path_)
+                        mgr_.enqueue(UploadTask(
+                            local_path=path_, path_in_repo=rel_, kind=kind_,
+                            step=step_, sha256=sha, created_at=__import__('time').time(),
+                        ))
+                    except Exception as e:  # noqa: BLE001
+                        print(f'[auto-upload] enqueue failed for {path_}: '
+                              f'{type(e).__name__}: {e}', flush=True)
+                    finally:
+                        try:
+                            q.task_done()
+                        except Exception:
+                            pass
+
+            t = threading.Thread(target=_worker, daemon=True, name='auto-upload-enqueue')
+            t.start()
+            _ENQUEUE_EXECUTOR = q
+    _ENQUEUE_EXECUTOR.put((mgr, Path(local_path), rel, kind, int(step)))
+
+
+def wait_artifact_enqueues(timeout: float = 30.0) -> bool:
+    """Wait (bounded) for pending async fingerprint+enqueue tasks to finish."""
+    q = _ENQUEUE_EXECUTOR
+    if q is None:
+        return True
+    import time as _time
+    end = _time.monotonic() + max(0.0, float(timeout))
+    while q.unfinished_tasks > 0:
+        if _time.monotonic() >= end:
+            return False
+        _time.sleep(0.05)
+    return True
 
 
 class Saver:
@@ -138,17 +199,11 @@ class Saver:
         if mgr is None or not is_main_process():
             return
         try:
-            from auto_upload.uploader import UploadTask, _fingerprint
             rel = f'{self.save_root.name}/{Path(local_dir).name}'
-            # Use the same content fingerprint as _latest_artifact() /
-            # _latest_checkpoint() so save-hook and periodic/exit sweeps
-            # deduplicate the same artifact instead of uploading it twice.
-            sha = _fingerprint(local_dir)
-            import time as _time
-            mgr.enqueue(UploadTask(
-                local_path=Path(local_dir), path_in_repo=rel, kind=kind,
-                step=step, sha256=sha, created_at=_time.time(),
-            ))
+            # Fingerprint (sha256 of model.safetensors) + enqueue on ONE
+            # background worker per process so saves never block training and
+            # task order matches save order.  Errors are only logged.
+            _enqueue_artifact_async(mgr, Path(local_dir), rel, kind, step)
         except Exception as e:  # noqa: BLE001 - upload errors must never kill training
             print(f'[auto-upload] enqueue failed for {local_dir}: {type(e).__name__}: {e}', flush=True)
 

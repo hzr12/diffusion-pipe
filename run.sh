@@ -8,9 +8,10 @@
 #   export ANIMA_MODEL=/path/to/你的主权重.safetensors      # 自己选的 Anima 权重
 #   export MODELSCOPE_TOKEN=ms-xxxx                        # 上传用
 #   export MODELSCOPE_REPO=your-name/anima-fft            # 上传目标仓库
-#   ./run.sh                  # 全量训练（自动从 ModelScope 下 VAE/Qwen3 + 流式数据）
-#   ./run.sh --steps 50        # 冒烟 50 步
-#   ./run.sh --resume          # 从 ModelScope latest.json 拉最新检查点并续训
+#   ./run.sh                  # 全量训练（自动从 ModelScope 检查/恢复最新检查点 + VAE/Qwen3 + 流式数据）
+#   ./run.sh --steps 50        # 冒烟 50 步（不自动 resume；除非同时 --resume）
+#   ./run.sh --resume          # 强制从 ModelScope latest.json 拉最新检查点并续训（失败则报错退出）
+#   ./run.sh --fresh           # 忽略远端检查点，从零开始
 #   ./run.sh --probe           # 只体检环境
 # ==============================================================================
 set -euo pipefail
@@ -47,6 +48,10 @@ RESOLUTIONS="${RESOLUTIONS:-512}"
 LRU_GB="${LRU_GB:-5.0}"
 WARMUP_SAMPLES="${WARMUP_SAMPLES:-128}"
 UPLOAD_INTERVAL="${UPLOAD_INTERVAL:-20}"
+KEEP_LOCAL_CHECKPOINTS="${KEEP_LOCAL_CHECKPOINTS:-2}"   # 本地只保留最新 N 份 global_step*（上传成功后清理）
+PREFETCH_SAMPLES="${PREFETCH_SAMPLES:-16}"             # 异步预取：每个 AR 桶提前下载/预处理多少张
+PREFETCH_WORKERS="${PREFETCH_WORKERS:-2}"              # 异步预取：全局并发下载线程数
+AUTO_RESUME="${AUTO_RESUME:-1}"                       # 1 = 启动时自动从 ModelScope latest.json 续训
 CHECKPOINT_MINUTES="${CHECKPOINT_MINUTES:-20}"
 SAVE_EVERY_EPOCHS="${SAVE_EVERY_EPOCHS:-1}"
 EPOCHS="${EPOCHS:-1000}"
@@ -57,13 +62,15 @@ die() { printf '\033[1;31m[run] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 DO_PROBE=0
 DO_RESUME=0
+DO_FRESH=0
 STEPS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --probe)          DO_PROBE=1; shift ;;
     --resume)          DO_RESUME=1; shift ;;
+    --fresh)          DO_FRESH=1; shift ;;
     --steps)           STEPS="$2"; shift 2 ;;
-    -h|--help)         sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help)         sed -n '2,19p' "$0"; exit 0 ;;
     *)                 die "unknown argument: $1 (use --help)" ;;
   esac
 done
@@ -221,6 +228,7 @@ repo_id = '${MODELSCOPE_REPO:-}'
 upload_interval_minutes = $UPLOAD_INTERVAL
 private = true
 max_workers = 4
+keep_local_checkpoints = $KEEP_LOCAL_CHECKPOINTS
 EOF
 
 # ------------------------------------------------------------------------------
@@ -239,6 +247,9 @@ max_size_gb = $LRU_GB
 warmup_samples = $WARMUP_SAMPLES
 eviction_batch = 16
 cache_dir = '$CACHE_DIR'
+# 异步获取+CPU 预处理：后台线程提前下载 future samples，训练线程只做 GPU VAE/TE encode
+prefetch_samples = $PREFETCH_SAMPLES
+prefetch_workers = $PREFETCH_WORKERS
 
 [source]
 plugin = 'booru_live'
@@ -269,18 +280,45 @@ EOF
 # 5. 启动训练
 # ------------------------------------------------------------------------------
 RESUME_ARGS=()
-if [[ "$DO_RESUME" == "1" ]]; then
-  [[ -n "${MODELSCOPE_REPO:-}" ]] || die "--resume 需要 MODELSCOPE_REPO"
-  log "从 ModelScope ($MODELSCOPE_REPO) 拉取最新 checkpoint ..."
-  # resume.py writes all diagnostics to stderr; stdout carries only the run name.
-  MS_RUN_NAME="$(MODELSCOPE_REPO="$MODELSCOPE_REPO" OUTPUT_DIR="$OUTPUT_DIR" \
-    python -m auto_upload.resume)"
-  MS_RUN_NAME="${MS_RUN_NAME//$'\r'/}"
-  MS_RUN_NAME="$(printf '%s' "$MS_RUN_NAME" | tail -n 1 | tr -d '[:space:]')"
-  if [[ -n "$MS_RUN_NAME" ]]; then
-    RESUME_ARGS+=(--resume_from_checkpoint "$MS_RUN_NAME")
+# 自动续训：默认启动即检查 ModelScope latest.json 并恢复最新检查点；
+# --fresh 关闭，--resume 强制（失败会退出），--steps 冒烟默认不恢复。
+WANT_AUTO_RESUME=0
+if [[ "$DO_FRESH" == "1" ]]; then
+  log "--fresh：忽略远端检查点，从零开始"
+elif [[ "$DO_RESUME" == "1" ]]; then
+  WANT_AUTO_RESUME=1
+elif [[ "$AUTO_RESUME" == "1" && -z "$STEPS" ]]; then
+  WANT_AUTO_RESUME=1
+fi
+if [[ "$WANT_AUTO_RESUME" == "1" ]]; then
+  if [[ -z "${MODELSCOPE_REPO:-}" ]]; then
+    if [[ "$DO_RESUME" == "1" ]]; then
+      die "--resume 需要 MODELSCOPE_REPO"
+    fi
+    log "未设置 MODELSCOPE_REPO，跳过自动续训检查"
   else
-    log "ModelScope 无可用 checkpoint，从零开始"
+    log "自动续训：从 ModelScope ($MODELSCOPE_REPO) 检查最新 checkpoint ..."
+    set +e
+    # resume.py writes all diagnostics to stderr; stdout carries only the run name.
+    MS_RUN_NAME="$(MODELSCOPE_REPO="$MODELSCOPE_REPO" OUTPUT_DIR="$OUTPUT_DIR" \
+      python -m auto_upload.resume)"
+    MS_RC=$?
+    set -e
+    MS_RUN_NAME="${MS_RUN_NAME//$'\r'/}"
+    MS_RUN_NAME="$(printf '%s' "$MS_RUN_NAME" | tail -n 1 | tr -d '[:space:]')"
+    if [[ "$MS_RC" -ne 0 ]]; then
+      if [[ "$DO_RESUME" == "1" ]]; then
+        die "从 ModelScope 恢复 checkpoint 失败（exit $MS_RC）"
+      fi
+      log "WARN: 自动续训检查失败（exit $MS_RC），从零开始"
+      MS_RUN_NAME=""
+    fi
+    if [[ -n "$MS_RUN_NAME" ]]; then
+      RESUME_ARGS+=(--resume_from_checkpoint "$MS_RUN_NAME")
+      log "自动续训：恢复 run=$MS_RUN_NAME"
+    else
+      log "ModelScope 无可用 checkpoint，从零开始"
+    fi
   fi
 fi
 FINAL_CFG="$CONFIG_MAIN"

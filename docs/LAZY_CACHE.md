@@ -70,6 +70,32 @@ If your `Sample` provides `width`, `height`, `frames`, the dataset does not need
 to download the image just to compute buckets; otherwise `open_media()` is called
 once during bucket assignment at startup.
 
+## Asynchronous prefetching (default on in `run.sh`)
+
+`[lazy_cache] prefetch_samples = 16` and `prefetch_workers = 2` start background
+daemon threads per size bucket. They resolve the *next* `prefetch_samples`
+samples of the iteration order in advance: `source.get()` (caption HTTP Range
+read), `open_media()` (image HTTP Range read + decode) and the CPU
+resize/crop/`to_tensor` preprocessing. The training thread then only runs the
+(short) on-demand VAE / text-encoder GPU work and the optimizer step; the
+prefetched CPU tensor is passed straight to the VAE task.
+
+- Concurrency is globally capped by `prefetch_workers` (one semaphore shared by
+  all buckets), so the number of simultaneous HTTP Range downloads stays small;
+  the look-ahead window is bounded by `prefetch_samples` per bucket.
+- Only samples whose latent is not already in the LRU (`LazyCache.contains`) are
+  fetched. A prefetch failure is logged and the main thread transparently
+  retries the sample synchronously; prefetch can never crash training.
+- `prefetch_samples = 0` (code default, for deterministic unit tests) disables
+  the threads. The generated config from `run.sh` enables it.
+- GPU VAE/TE computation is **not** moved off the training thread: doing CUDA /
+  ROCm work from multiple threads next to DeepSpeed is unsafe (shared current
+  stream, CUDA graphs/activation-checkpoint state), so only I/O + CPU work is
+  overlapped.
+- Note the VAE/TE forward still happens inside `Dataset.__getitem__` before
+  the step, as in the upstream lazy path; `prefetch` overlaps the slow network
+  part, not the GPU encode itself.
+
 ## Caveats
 
 - **Hit rate**: with a virtual stream larger than the LRU capacity, random-access

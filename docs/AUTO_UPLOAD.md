@@ -15,6 +15,7 @@ token = 'ms-xxxx'                         # or MODELSCOPE_TOKEN (recommended)
 upload_interval_minutes = 20              # periodic sweep (default 20)
 private = true                            # create repo as private if missing
 max_workers = 4
+keep_local_checkpoints = 2                # keep only newest N global_step* per run (0 = keep all)
 # upload_command = 'ms upload'             # optional custom CLI alternative
 ```
 
@@ -48,15 +49,28 @@ periodic sweep and exit drain. `latest.json` is only updated when a
 **DeepSpeed checkpoint** (`kind='checkpoint'`) finishes uploading, so
 `--resume` always restores optimizer/scheduler state rather than a plain model.
 
-## Resume from ModelScope (`./run.sh --resume`)
+## Resume from ModelScope (automatic by default)
 
 `auto_upload/resume.py` reads `latest.json` from `MODELSCOPE_REPO` via
 `modelscope.hub.snapshot_download` (with `allow_patterns`, so `latest.json` is
 fetched first and only the referenced checkpoint subtree is downloaded),
 recreates DeepSpeed's layout (`output_dir/<run>/latest` pointer +
 `output_dir/<run>/global_stepN/...`) and passes `--resume_from_checkpoint <run>`
-to `train.py`. If no `latest.json` exists, training starts from scratch. You can
-override the downloader via `MODELSCOPE_RESUME_CMD` (e.g. `modelscope download
+to `train.py`.
+
+`./run.sh` now **automatically checks ModelScope on every start** (when
+`MODELSCOPE_REPO` is set and no `--steps` smoke run / `--fresh` is requested):
+if a `latest.json` exists the newest checkpoint is downloaded and training
+continues from it; if none exists (first run) or the check/download fails
+transiently, a warning is printed and training starts from scratch. `AUTO_RESUME=0`
+disables the automatic check. `--resume` forces it (and exits on error);
+`--fresh` ignores remote checkpoints and starts from zero.
+
+When the local directory of the same run already contains checkpoints (e.g. a
+previous resume left newer `global_stepN` dirs), the newest local one is used
+even if remote `latest.json` points to an older step.
+
+You can override the downloader via `MODELSCOPE_RESUME_CMD` (e.g. `modelscope download
 --model {repo} {path} --local_dir {dst}`). Dataset-type repos are supported via
 `MODELSCOPE_REPO_TYPE=dataset`. Diagnostics go to stderr, so
 `python -m auto_upload.resume` prints only the run name on stdout.
@@ -68,9 +82,17 @@ Saved checkpoints include a copy of the training config; secret values
 
 - Only rank 0 enqueues uploads; in multi-GPU runs the save barriers in `Saver`
   already ensure `save_dir` is complete before `_notify_upload()` is called.
-- `auto_upload` does not delete local checkpoints. On a small ephemeral disk,
-  delete old `global_step*` / `epoch*` directories only after seeing
-  `[auto-upload] uploaded ...` in the log.
+- **Local retention**: `keep_local_checkpoints = 2` (default) keeps only the
+  two newest `global_step*` directories of the run on local disk. Cleanup runs
+  in the upload worker **after** a checkpoint upload and its `latest.json`
+  pointer succeeded, and never deletes a checkpoint that is still queued /
+  uploading or has not been uploaded successfully. Remote history is untouched.
+  `epoch*` model dirs, `latest`, configs are not deleted. Set `0` to keep all.
+- Uploads are fully asynchronous: periodic sweeps and the sha256 fingerprinting
+  of saved artifacts run on background threads, and the ModelScope upload
+  itself runs in the dedicated upload worker. Only process-exit drain waits for
+  the queue (bounded by `shutdown(timeout=300)`), and `save_quit`/SIGTERM are
+  handled by the same mechanism.
 - ModelScope auto-creates a missing repo as public when using the CLI; this
   module calls `create_model(..., visibility=PRIVATE)` when `private = true`.
 

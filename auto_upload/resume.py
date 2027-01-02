@@ -82,6 +82,23 @@ def download_checkpoint(repo_id: str, path_in_repo: str, output_dir: Path,
     marker = run_dir / '.ms_resume_complete'
     if marker.exists() and target.is_dir():
         print(f'[resume] already present: {target}', file=sys.stderr, flush=True)
+        # The downloaded checkpoint may be several steps behind the remote
+        # latest.json (a new step was uploaded while this machine was down).
+        # Resume from the newest *local* global_step* of that run instead.
+        local_steps = sorted(
+            (int(p.name[len('global_step'):]), p.name)
+            for p in run_dir.iterdir()
+            if p.is_dir() and p.name.startswith('global_step')
+            and p.name[len('global_step'):].isdigit())
+        chosen = item_name
+        if local_steps and local_steps[-1][1] != item_name:
+            chosen = local_steps[-1][1]
+            latest = run_dir / 'latest'
+            old = latest.read_text(encoding='utf-8').strip() if latest.exists() else ''
+            if old != chosen:
+                latest.write_text(chosen, encoding='utf-8')
+            print(f'[resume] using newer local checkpoint {chosen} (remote latest.json -> {item_name})',
+                  file=sys.stderr, flush=True)
         return run_name
 
     token = token or os.environ.get('MODELSCOPE_TOKEN', '')
@@ -119,12 +136,31 @@ def download_checkpoint(repo_id: str, path_in_repo: str, output_dir: Path,
 
 def auto_resume(repo_id: str, output_dir: Path, token: str = '',
                 repo_type: str | None = None) -> str | None:
-    latest = read_latest_json(repo_id, token, repo_type=repo_type)
-    if not latest or not latest.get('path_in_repo'):
-        print(f'[resume] no latest.json in {repo_id}; starting fresh', file=sys.stderr, flush=True)
-        return None
-    return download_checkpoint(repo_id, latest['path_in_repo'], output_dir, token,
-                               repo_type=repo_type)
+    """Best-effort automatic resume: any failure -> None (train from scratch).
+
+    Called by run.sh by default on every start.  Network/API errors while
+    looking up ``latest.json`` or downloading the checkpoint are logged to
+    stderr and must not abort the launch (the run starts from step 0 instead).
+    """
+    last = None
+    for attempt in range(3):
+        try:
+            latest = read_latest_json(repo_id, token, repo_type=repo_type)
+            if not latest or not latest.get('path_in_repo'):
+                print(f'[resume] no latest.json in {repo_id}; starting fresh', file=sys.stderr, flush=True)
+                return None
+            return download_checkpoint(repo_id, latest['path_in_repo'], output_dir, token,
+                                       repo_type=repo_type)
+        except Exception as e:  # noqa: BLE001 - never block training start
+            last = e
+            print(f'[resume] attempt {attempt + 1} failed: {type(e).__name__}: {e}',
+                  file=sys.stderr, flush=True)
+            if attempt < 2:
+                import time as _time
+                _time.sleep(2 * (attempt + 1))
+    print(f'[resume] could not resume from {repo_id} ({type(last).__name__}: {last}); '
+          f'starting fresh', file=sys.stderr, flush=True)
+    return None
 
 
 if __name__ == '__main__':

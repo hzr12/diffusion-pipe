@@ -171,6 +171,11 @@ def get_data_iterator_for_step(dataloader, engine, num_micro_batches=None):
     num_micro_batches = num_micro_batches or engine.micro_batches
     if not (engine.is_first_stage() or engine.is_last_stage()):
         return None
+    # PipelineDataLoader.__iter__ returns self and __next__ already keeps one
+    # micro-batch prefetched; calling iter() here is a no-op.  Fetch all
+    # micro-batches for this step up-front (as before) so the async lazy
+    # prefetch workers get the whole step's lead time to finish the next
+    # samples while the current step trains on GPU.
     dataloader_iter = iter(dataloader)
     items = [next(dataloader_iter) for _ in range(num_micro_batches)]
     return iter(items)

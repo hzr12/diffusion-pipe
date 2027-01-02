@@ -710,3 +710,290 @@ def test_booru_get_skips_ids_missing_from_image_index():
         assert s.meta['id'] % 2 == 0, 'sampled an id without image-index entry'
         assert s.caption, 'sampled without caption'
     monkeypatch.undo()
+
+
+def test_upload_keeps_two_newest_local_checkpoints(tmp_path):
+    """After a checkpoint upload finishes, only the newest 2 global_step dirs
+    stay on disk; queued ones and non-checkpoint dirs are never deleted."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import auto_upload.uploader as up
+
+    run = tmp_path / 'output' / 'run1'
+    (run / 'epoch1').mkdir(parents=True)
+    (run / 'latest').write_text('global_step40')
+    for step in (10, 20, 30, 40):
+        d = run / f'global_step{step}'
+        d.mkdir()
+        (d / 'state.bin').write_bytes(b'x' * 10)
+
+    uploaded = []
+    gate = __import__('threading').Event()
+    started = __import__('threading').Event()
+
+    class FakeUploader:
+        def upload(self, task):
+            if task.kind == 'checkpoint' and task.step == 40:
+                started.set()
+                gate.wait(5)  # hold the newest upload while older ones finish
+            uploaded.append((task.kind, task.path_in_repo))
+
+    cfg = up.UploadConfig(repo_id='hzr12/test', upload_interval_minutes=0,
+                          include_latest_json=False, keep_local_checkpoints=2)
+    mgr = up.UploadManager(cfg, FakeUploader(), lambda: None)
+    for step in (10, 20, 30, 40):
+        d = run / f'global_step{step}'
+        mgr.enqueue(up.UploadTask(local_path=d, path_in_repo=f'run1/global_step{step}',
+                                  kind='checkpoint', step=step, sha256=f's{step}'))
+    assert started.wait(5)
+    gate.set()
+    mgr.enqueue(up.UploadTask(local_path=run / 'global_step10', path_in_repo='run1/x',
+                              kind='checkpoint', step=10, sha256='dup'), wait=True)
+    import time as _t
+    deadline = _t.monotonic() + 5
+    while _t.monotonic() < deadline and (run / 'global_step30').exists():
+        _t.sleep(0.05)
+    remaining = sorted(p.name for p in run.glob('global_step*'))
+    assert remaining == ['global_step30', 'global_step40'], remaining
+    assert (run / 'epoch1').is_dir() and (run / 'latest').is_file()
+    mgr.shutdown()
+
+
+def test_booru_caption_retries_transient_failures(monkeypatch):
+    """A transient caption fetch failure must not make get() give up: the
+    fetch is retried and later candidates still resolve."""
+    _install_stubs()
+    import lazy_cache.booru_live as bl
+
+    idx = bl._Index(['danbooru2026'], {'sfw': 100, 'nsfw': 0})
+    for iid in range(2000, 2060):
+        idx._entries[iid] = ('danbooru2026', 'sfw', 'g', 0)
+        idx._by_bucket['sfw'].append(iid)
+    idx._counts['sfw'] = 60
+    idx._ready.set()
+    monkeypatch.setattr(bl._Index, 'start', lambda self: None)
+    monkeypatch.setattr(bl.BooruLiveSource, '_start_background', lambda self: None)
+    src = bl.BooruLiveSource({'sources': ['danbooru2026'], 'max_samples': 20,
+                              'nl_ratio': 0.0, 'include_essence': False})
+    src._index = idx
+    monkeypatch.setattr(bl.BooruLiveSource, '_is_indexed', lambda self, source, iid: True)
+    calls = {'n': 0}
+
+    def flaky_captions(self, src_name, rg):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            self._note_error('caption danbooru2026 rg0: IOError: timeout')
+            return None
+        return {iid: 'blue_eyes 1girl' for iid in range(2000, 2060)}
+
+    monkeypatch.setattr(bl._Index, '_fetch_captions', flaky_captions)
+    monkeypatch.setattr(bl.time, 'sleep', lambda s: None)
+    s = src.get(0)
+    assert s.caption and 'blue eyes' in s.caption
+    assert calls['n'] >= 2
+
+
+def test_booru_get_error_includes_index_errors(monkeypatch):
+    _install_stubs()
+    import lazy_cache.booru_live as bl
+    idx = bl._Index(['danbooru2026'], {'sfw': 100, 'nsfw': 0})
+    for iid in range(3000, 3040):
+        idx._entries[iid] = ('danbooru2026', 'sfw', 'g', 0)
+        idx._by_bucket['sfw'].append(iid)
+    idx._counts['sfw'] = 40
+    idx._ready.set()
+    monkeypatch.setattr(bl._Index, 'start', lambda self: None)
+    monkeypatch.setattr(bl.BooruLiveSource, '_start_background', lambda self: None)
+    monkeypatch.setattr(bl.time, 'sleep', lambda s: None)
+    src = bl.BooruLiveSource({'sources': ['danbooru2026'], 'max_samples': 20,
+                              'nl_ratio': 0.0, 'include_essence': False})
+    src._index = idx
+    monkeypatch.setattr(bl.BooruLiveSource, '_is_indexed', lambda self, source, iid: True)
+    monkeypatch.setattr(bl._Index, 'caption', lambda self, iid, prefix='': None)
+    idx._note_error('caption danbooru2026 rg0: IOError: boom')
+    with pytest.raises(RuntimeError, match='boom'):
+        src.get(0)
+
+
+def test_lazy_dataset_async_prefetch_hides_io(tmp_path):
+    """With prefetch enabled, I/O for later samples overlaps the first
+    sample's processing; data is still correct and compute stays on the
+    calling (training) thread."""
+    import threading as _th
+    import time as _time
+    _load_package()
+    import lazy_cache.dataset as lcd
+    from lazy_cache.cache import LazyCache
+    from lazy_cache.source import Sample, SampleSource
+    from PIL import Image
+
+    class SlowSrc(SampleSource):
+        def __init__(self):
+            self.data = [Sample(ref=f'ref://{i}', caption=f'cap {i}', width=320, height=320)
+                         for i in range(12)]
+            self.open_calls = []
+            self.open_threads = set()
+
+        def __len__(self):
+            return len(self.data)
+
+        def get(self, i):
+            return self.data[i]
+
+        def open_media(self, ref):
+            self.open_threads.add(_th.current_thread().name)
+            self.open_calls.append(ref)
+            _time.sleep(0.4)
+            return Image.new('RGB', (320, 320), (i := int(ref.split('//')[1]) * 10, 20, 30))
+
+    class Mgr:
+        def __init__(self):
+            self.threads = set()
+
+        def _handle_task(self, task):
+            self.threads.add(_th.current_thread().name)
+            if task[0] == 0:
+                task[-1].send({'latents': torch.zeros(1, 2, 8, 8)})
+            else:
+                task[-1].send({'text_embeds': torch.zeros(1, 4)})
+
+    src = SlowSrc()
+    cache_dir = tmp_path / 'cache'
+    mgr = Mgr()
+    class Model:
+        name = 'pf_model'
+        pixels_round_to_multiple = 32
+        framerate = None
+        def get_vae(self): return 'v'
+        def get_text_encoders(self): return ['te']
+        def get_call_vae_fn(self, v): return lambda tensor: {'latents': tensor}
+        def get_call_text_encoder_fn(self, te): return lambda caption, is_video: {'text_embeds': torch.zeros(1, 4)}
+
+    acc = lcd._LazySampleAccess(src)
+    sbd = lcd.LazySizeBucketDataset(
+        list(range(12)), {}, (1.0, 320, 320, 1), src, {'path': str(tmp_path), 'num_repeats': 1},
+        mgr, 1, False, access=acc,
+        latent_cache=LazyCache(cache_dir, max_size_gb=0, max_items=100, namespace='l'),
+        text_embedding_caches=[LazyCache(cache_dir, max_size_gb=0, max_items=100, namespace='t')],
+        prefetch_semaphore=_th.Semaphore(3),
+    )
+    sbd.prefetch_samples = 6
+    sbd.prefetch_workers = 3
+    sbd.prefetch_start()
+    try:
+        # Let the workers download a few samples in the background.
+        _time.sleep(0.9)
+        n_before = len(src.open_calls)
+        t0 = _time.monotonic()
+        items = [sbd[i] for i in range(6)]
+        elapsed = _time.monotonic() - t0
+        assert all('latents' in it and 'text_embeds' in it for it in items)
+        # GPU-style work must have run on the training thread only.
+        assert mgr.threads == {_th.current_thread().name}, mgr.threads
+        # Prefetch workers did the downloads on their own threads.
+        assert any(t.startswith('lazy-prefetch') for t in src.open_threads), src.open_threads
+        # Much faster than 6 * 0.4s serial download.
+        assert elapsed < 1.8, elapsed
+        assert n_before >= 1
+    finally:
+        sbd.prefetch_stop()
+
+
+def test_run_sh_generates_prefetch_and_local_retention(tmp_path):
+    """run.sh's generated main/data TOMLs enable async prefetch and keep 2
+    local checkpoints, and auto-resume is the default entry point."""
+    import re, tomllib
+    text = (Path(__file__).resolve().parents[1] / 'run.sh').read_text(encoding='utf-8')
+    assert 'AUTO_RESUME="${AUTO_RESUME:-1}"' in text
+    assert '--fresh)' in text
+    m = re.search(r'cat > "\$CONFIG_DATA" <<EOF\n(.*?)\nEOF', text, re.S)
+    assert m, 'data TOML heredoc not found'
+    tpl = m.group(1)
+    assert 'prefetch_samples = $PREFETCH_SAMPLES' in tpl
+    assert 'prefetch_workers = $PREFETCH_WORKERS' in tpl
+    rendered = tpl.replace('$BOORU_SFW', '3000').replace('$BOORU_NSFW', '2500')
+    rendered = rendered.replace('$SOURCES_TOML', "['danbooru2026']")
+    rendered = re.sub(r"\$\{?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}?", '1', rendered)
+    rendered = rendered.replace("= '1'", "= 'x'")
+    data = tomllib.loads(rendered)
+    assert 'prefetch_samples' in data['lazy_cache'] and 'prefetch_workers' in data['lazy_cache']
+    m = re.search(r'cat > "\$CONFIG_MAIN" <<EOF\n(.*?)\nEOF', text, re.S)
+    tpl = m.group(1)
+    assert 'keep_local_checkpoints = $KEEP_LOCAL_CHECKPOINTS' in tpl
+    rendered = tpl.replace('$MAX_STEPS_LINE', '')
+    rendered = re.sub(r"\$\{?[A-Za-z_][A-Za-z0-9_]*(?::-[^}]*)?\}?", '1', rendered)
+    rendered = rendered.replace("= '1'", "= 'x'")
+    main = tomllib.loads(rendered)
+    assert main['auto_upload']['keep_local_checkpoints'] == 1
+
+
+def test_resume_reuses_newer_local_checkpoint(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import auto_upload.resume as res
+    out = tmp_path / 'output'
+    run = out / 'run1'
+    for step in (10, 20):
+        (run / f'global_step{step}').mkdir(parents=True)
+    (run / 'latest').write_text('global_step10')
+    (run / '.ms_resume_complete').write_text('done')
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(res, 'read_latest_json', lambda *a, **k: {'path_in_repo': 'run1/global_step10'})
+    assert res.auto_resume('a/b', out) == 'run1'
+    # Remote latest points to step 10 but local already has step 20 -> use 20.
+    assert (run / 'latest').read_text() == 'global_step20'
+    monkeypatch.undo()
+
+
+def test_auto_resume_failure_starts_fresh(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import auto_upload.resume as res
+    monkeypatch = pytest.MonkeyPatch()
+    calls = {'n': 0}
+
+    def boom(*a, **k):
+        calls['n'] += 1
+        raise IOError('network down')
+    monkeypatch.setattr(res, 'read_latest_json', boom)
+    monkeypatch.setattr(res.time if hasattr(res, 'time') else __import__('time'), 'sleep', lambda s: None)
+    assert res.auto_resume('a/b', tmp_path) is None
+    assert calls['n'] == 3
+    monkeypatch.undo()
+
+
+def test_shutdown_flushes_async_enqueue_and_failed_checkpoint_is_kept(tmp_path):
+    """A checkpoint whose fingerprint+enqueue is still in flight is included in
+    the exit drain; a checkpoint whose upload failed is never deleted."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    __import__('test.test_lazy_cache', fromlist=['_install_stubs'])._install_stubs()
+    import auto_upload.uploader as up
+    import importlib
+    import sys as _sys
+    _sys.modules.pop('utils.saver', None)  # earlier tests may have installed a stub
+    sv = importlib.import_module('utils.saver')
+
+    run = tmp_path / 'output' / 'run1'
+    for step in (10, 20, 30):
+        d = run / f'global_step{step}'
+        d.mkdir(parents=True)
+        (d / 'state.bin').write_bytes(b'x' * (step * 100))
+    uploaded = []
+
+    class FlakyUploader:
+        def upload(self, task):
+            if task.kind == 'checkpoint' and task.step == 20:
+                raise IOError('network down')
+            uploaded.append((task.kind, task.path_in_repo, task.step))
+
+    cfg = up.UploadConfig(repo_id='a/b', upload_interval_minutes=0, include_latest_json=False,
+                          keep_local_checkpoints=2)
+    mgr = up.UploadManager(cfg, FlakyUploader(), lambda: None)
+    for step in (10, 20, 30):
+        sv._enqueue_artifact_async(mgr, run / f'global_step{step}', f'run1/global_step{step}',
+                                   'checkpoint', step)
+    # Shutdown must wait for the async fingerprint/enqueue threads first.
+    mgr.shutdown(timeout=15)
+    assert any(k == 'checkpoint' and s == 30 for k, _, s in uploaded), uploaded
+    # Failed checkpoint (20) must still be on disk, as must the newest (30);
+    # the already-uploaded old one (10) is deleted to satisfy keep=2.
+    names = sorted(p.name for p in run.glob('global_step*'))
+    assert 'global_step20' in names and 'global_step30' in names, names
+    assert 'global_step10' not in names, names

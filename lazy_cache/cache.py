@@ -185,6 +185,27 @@ class LazyCache:
             ).fetchone()
             return row is not None
 
+    def contains(self, idx: int, namespace: str | None = None) -> bool:
+        """Cheap existence probe (no torch.load, no LRU touch).
+
+        Used by the background prefetch workers: if the latent is already on
+        disk there is no reason to download/decode the image again.
+        """
+        ns = namespace or self.namespace
+        with self._lock:
+            row = self._conn.execute(
+                'SELECT filename FROM entries WHERE namespace=? AND idx=?',
+                (ns, idx),
+            ).fetchone()
+            if row is None:
+                return False
+            path = self._path_for(row[0])
+            if path.exists():
+                return True
+            self._conn.execute('DELETE FROM entries WHERE namespace=? AND idx=?', (ns, idx))
+            self._conn.commit()
+            return False
+
     def get_or_compute(self, idx: int, namespace: str | None = None, compute_fn: Callable[[int], dict[str, Any]] | None = None) -> dict[str, Any]:
         ns = namespace or self.namespace
         fn = compute_fn or self.compute_fn

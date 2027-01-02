@@ -100,6 +100,10 @@ class UploadConfig:
     upload_command: str = ''
     include_latest_json: bool = True
     keep_local: bool = True
+    # How many newest local DeepSpeed checkpoints (global_step*) to keep per
+    # run directory.  0/None disables local cleanup.  Old checkpoints are
+    # removed only *after* a newer checkpoint has been uploaded successfully.
+    keep_local_checkpoints: int = 2
 
     @classmethod
     def from_config(cls, config: dict[str, Any], args: Any = None) -> 'UploadConfig | None':
@@ -127,6 +131,7 @@ class UploadConfig:
             upload_command=str(tbl.get('upload_command', '')),
             include_latest_json=bool(tbl.get('include_latest_json', True)),
             keep_local=bool(tbl.get('keep_local', True)),
+            keep_local_checkpoints=int(tbl.get('keep_local_checkpoints', 2)),
         )
 
 
@@ -250,6 +255,11 @@ class UploadManager:
         self._done_keys: set[tuple[str, str]] = set()
         self._last_periodic = time.monotonic()
         self._hooks_installed = False
+        self._current_task: UploadTask | None = None
+        self._uploaded_checkpoints: set[Path] = set()
+        self._failed_checkpoints: set[Path] = set()
+        self._sweep_lock = threading.Lock()
+        self._sweep_running = False
         self.install_exit_hooks()
 
     def install_exit_hooks(self) -> None:
@@ -286,9 +296,25 @@ class UploadManager:
         if now - self._last_periodic < interval:
             return
         self._last_periodic = now
-        task = self.on_latest()
-        if task is not None:
-            self.enqueue(task)
+        # Fingerprinting a model file (sha256) can take seconds: never run the
+        # periodic sweep on the training thread.  A single daemon worker does
+        # it and enqueues the result into the normal upload FIFO.
+        with self._sweep_lock:
+            if self._sweep_running:
+                return
+            self._sweep_running = True
+
+        def _sweep():
+            try:
+                task = self.on_latest()
+                if task is not None:
+                    self.enqueue(task)
+            except Exception as e:  # noqa: BLE001 - never crash training
+                print(f'[auto-upload] periodic sweep failed: {type(e).__name__}: {e}', flush=True)
+            finally:
+                with self._sweep_lock:
+                    self._sweep_running = False
+        threading.Thread(target=_sweep, daemon=True, name='auto-upload-sweep').start()
 
     def _run(self) -> None:
         import queue as _q
@@ -306,6 +332,7 @@ class UploadManager:
             if key in self._done_keys or key == self._last_done_key:
                 self._queue.task_done()
                 continue
+            self._current_task = task
             try:
                 self.uploader.upload(task)
                 # Only a DeepSpeed checkpoint (or a model when no checkpoint
@@ -317,11 +344,86 @@ class UploadManager:
                     self._write_latest(task)
                 self._done_keys.add(key)
                 self._last_done_key = key
+                if task.kind == 'checkpoint':
+                    self._uploaded_checkpoints.add(Path(task.local_path))
+                    self._failed_checkpoints.discard(Path(task.local_path))
                 print(f'[auto-upload] uploaded {task.kind} {task.path_in_repo} (step={task.step})', flush=True)
+                self._cleanup_local_checkpoints(task)
             except Exception as e:  # noqa: BLE001 - never crash training on upload failure
+                if task.kind == 'checkpoint':
+                    self._failed_checkpoints.add(Path(task.local_path))
                 print(f'[auto-upload] FAILED {task.path_in_repo}: {type(e).__name__}: {e}', flush=True)
             finally:
+                self._current_task = None
                 self._queue.task_done()
+
+    def _pending_local_paths(self) -> set[Path]:
+        """Local paths still queued or currently uploading (never delete these)."""
+        queued: set[Path] = set()
+        with self._queue.mutex:
+            for item in self._queue.queue:
+                if item is not None:
+                    try:
+                        queued.add(Path(item.local_path))
+                    except Exception:  # noqa: BLE001
+                        pass
+        if self._current_task is not None:
+            queued.add(Path(self._current_task.local_path))
+        return queued
+
+    def _cleanup_local_checkpoints(self, task: UploadTask) -> None:
+        """Keep only the newest ``keep_local_checkpoints`` local checkpoints.
+
+        Runs in the upload worker after a checkpoint upload (and its
+        ``latest.json`` pointer) succeeded.  Only ``global_step*`` directories
+        of that run directory are considered; model/epoch directories,
+        ``latest``/config files and anything still queued for upload are never
+        touched.  The remote repo never loses checkpoints.
+        """
+        keep = int(getattr(self.cfg, 'keep_local_checkpoints', 0) or 0)
+        if task.kind != 'checkpoint' or keep <= 0:
+            return
+        try:
+            local = Path(task.local_path)
+            run_dir = local.parent
+            if not run_dir.is_dir():
+                return
+            ckpts = []
+            for p in run_dir.iterdir():
+                if not p.is_dir() or not p.name.startswith('global_step'):
+                    continue
+                suffix = p.name[len('global_step'):]
+                if suffix.isdigit():
+                    ckpts.append((int(suffix), p))
+            ckpts.sort(key=lambda x: x[0])
+            protected = self._pending_local_paths()
+            for step, p in ckpts[:-keep]:
+                if p in protected:
+                    print(f'[auto-upload] keep local checkpoint {p.name} (still uploading)', flush=True)
+                    continue
+                if p in self._failed_checkpoints:
+                    # Never delete a checkpoint whose upload failed: it may not
+                    # exist in the remote repo yet.  It is retried by the
+                    # periodic/exit sweep and kept on local disk until then.
+                    print(f'[auto-upload] keep local checkpoint {p.name} (upload failed earlier)', flush=True)
+                    continue
+                if p not in self._uploaded_checkpoints and step >= int(task.step):
+                    # Newer than the checkpoint just uploaded & never uploaded
+                    # by this process: keep it (disk is safer than data loss).
+                    print(f'[auto-upload] keep local checkpoint {p.name} (not uploaded yet)', flush=True)
+                    continue
+                # Older than the just-uploaded checkpoint: either uploaded in
+                # this process, or a leftover from a previous (resumed) run
+                # that was already superseded on the remote repo.
+                try:
+                    shutil.rmtree(p)
+                    self._uploaded_checkpoints.discard(p)
+                    print(f'[auto-upload] removed old local checkpoint {p} '
+                          f'(keep_local_checkpoints={keep})', flush=True)
+                except Exception as e:  # noqa: BLE001 - cleanup must never fail training
+                    print(f'[auto-upload] local cleanup failed for {p}: {type(e).__name__}: {e}', flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f'[auto-upload] local cleanup error: {type(e).__name__}: {e}', flush=True)
 
     def _write_latest(self, task: UploadTask) -> None:
         """Write a small local `latest.json` pointer and upload it too."""
@@ -356,6 +458,14 @@ class UploadManager:
         if self._stop.is_set():
             return
         deadline = time.monotonic() + max(0.0, float(timeout))
+        # The save hook fingerprints artifacts asynchronously: wait (bounded)
+        # for those enqueue tasks so their checkpoints are included in the
+        # final drain and not left behind as "not enqueued".
+        try:
+            import utils.saver as _saver
+            _saver.wait_artifact_enqueues(timeout=min(30.0, max(0.0, deadline - time.monotonic())))
+        except Exception:  # noqa: BLE001 - optional (tests may stub utils.saver)
+            pass
         # Enqueue newest artifact one last time in case it was written between
         # the last save hook and shutdown.
         try:
